@@ -483,6 +483,7 @@ export function renderEditorFrame(input: RenderFrameInput): void {
     isLightCanvas &&
     (captionStyle.presetId === 'editorial_shayari' ||
       captionStyle.presetId === 'kinecut_ivory' ||
+      captionStyle.presetId === 'stanza_staircase' ||
       captionStyle.presetId === 'editorial' ||
       captionStyle.presetId === 'cinematic' ||
       captionStyle.presetId === 'romantic' ||
@@ -498,7 +499,8 @@ export function renderEditorFrame(input: RenderFrameInput): void {
       time,
       captionStyle.canvasBgColor || '#FFF5F8',
       captionStyle.activeWordColor || '#BE0E54',
-      captionStyle.presetId === 'kinecut_ivory',
+      captionStyle.presetId === 'kinecut_ivory' ||
+        captionStyle.presetId === 'stanza_staircase',
     );
   }
 
@@ -1010,6 +1012,16 @@ const PRESET_PAIRING_RULES: Record<string, PresetPairingRule> = {
     supportItalic: true,
     supportScaleBoost: 0.88,
   },
+  stanza_staircase: {
+    baseFont: 'Outfit',
+    heroFont: 'Outfit',
+    heroWeight: 900,
+    heroUppercase: true,
+    heroScaleBoost: 1.65,
+    supportFont: 'Outfit',
+    supportItalic: false,
+    supportScaleBoost: 0.92,
+  },
   editorial: {
     baseFont: 'Playfair Display',
     heroFont: 'Anton',
@@ -1229,6 +1241,12 @@ function renderCaptionOverlay(
           });
 
   if (words.length === 0) return;
+
+  // Use dedicated 3–4 line multi-color staircase renderer matching Drive reference style
+  if (!style.backgroundEnabled && style.presetId === 'stanza_staircase') {
+    renderStaircaseBoldOverlay(ctx, w, h, timeMs, caption, words, style, scriptMode);
+    return;
+  }
 
   // Use dedicated 3-tier KineCut kinetic magazine layout for editorial & romantic presets
   if (
@@ -2058,4 +2076,273 @@ function renderEditorialMagazineOverlay(
     renderSupportRow(r, cursorY + supportLineH / 2, true);
     cursorY += supportLineH;
   }
+}
+
+function renderStaircaseBoldOverlay(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  timeMs: number,
+  caption: CaptionSegment,
+  words: CaptionWord[],
+  style: CaptionStyleConfig,
+  scriptMode: ScriptMode,
+): void {
+  const isLandscape = w >= h * 1.15;
+  const scaleBase = isLandscape ? h / 1080 : w / 1080;
+  const safePadX = w * 0.085;
+  const maxBlockW = Math.max(w * 0.56, Math.min(w - safePadX * 2, w * 0.84));
+  const getText = (wd: CaptionWord) =>
+    (scriptMode === 'devanagari' ? wd.devanagariWord : wd.hinglishWord).trim();
+
+  const heroIdx = pickEditorialHeroIndex(words, scriptMode);
+
+  // Choose a secondary contrast word in forest green (or user gradientStart) distinct from hero
+  const stairFillers = new Set([
+    'hai', 'hain', 'ho', 'tha', 'thi', 'the', 'ka', 'ki', 'ke', 'ko',
+    'se', 'ne', 'me', 'mein', 'pe', 'par', 'aur', 'ek', 'toh', 'bhi',
+    'na', 'ye', 'yeh', 'wo', 'woh', 'a', 'an', 'the', 'is', 'in', 'on', 'to', 'of',
+  ]);
+  let secondaryIdx = -1;
+  let bestSecScore = -1;
+  words.forEach((wd, idx) => {
+    if (idx === heroIdx) return;
+    const raw = getText(wd).toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+    if (!raw) return;
+    const score = (stairFillers.has(raw) ? 0 : 10) + Math.min(8, raw.length);
+    if (score > bestSecScore) {
+      bestSecScore = score;
+      secondaryIdx = idx;
+    }
+  });
+  if (words.length < 3) secondaryIdx = -1;
+
+  // Build 2..4 diagonal staircase rows so the layout stays crisp for any scene word count
+  interface StairToken {
+    word: CaptionWord;
+    role: 'hero' | 'secondary' | 'lead_italic' | 'bold';
+  }
+  const tokens: StairToken[] = words.map((word, idx) => {
+    const clean = getText(word).toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+    let role: StairToken['role'] = 'bold';
+    if (idx === heroIdx) role = 'hero';
+    else if (idx === secondaryIdx) role = 'secondary';
+    else if (
+      words.length >= 4 &&
+      (idx === words.length - 1 || (idx === 0 && stairFillers.has(clean)))
+    ) {
+      role = 'lead_italic';
+    }
+    return {word, role};
+  });
+
+  const rows: StairToken[][] = [];
+  if (tokens.length <= 2) {
+    tokens.forEach((t) => rows.push([t]));
+  } else if (tokens.length === 3) {
+    if (heroIdx === 1) {
+      rows.push([tokens[0]], [tokens[1]], [tokens[2]]);
+    } else if (heroIdx === 0) {
+      rows.push([tokens[0]], [tokens[1], tokens[2]]);
+    } else {
+      rows.push([tokens[0], tokens[1]], [tokens[2]]);
+    }
+  } else {
+    let cur: StairToken[] = [];
+    for (const tk of tokens) {
+      if (tk.role === 'hero') {
+        if (cur.length > 0) {
+          rows.push(cur);
+          cur = [];
+        }
+        rows.push([tk]);
+      } else {
+        cur.push(tk);
+        if (cur.length >= 2 && rows.length < 3) {
+          rows.push(cur);
+          cur = [];
+        }
+      }
+    }
+    if (cur.length > 0) rows.push(cur);
+  }
+
+  const fontSliderScale = Math.max(0.68, Math.min(1.65, (style.fontSize || 68) / 64));
+  const boldBaseSize = Math.round((isLandscape ? 88 : 82) * scaleBase * fontSliderScale);
+  const heroTargetSize = Math.round(boldBaseSize * 1.62);
+  const secTargetSize = Math.round(boldBaseSize * 1.18);
+  const italicTargetSize = Math.round(boldBaseSize * 0.66);
+
+  const inkColor = style.textColor || '#171717';
+  const heroColor = words[heroIdx]?.wordColor || style.activeWordColor || '#BE185D';
+  const secColor = style.gradientStart || '#166534';
+  const boldFont = style.fontFamily || 'Outfit';
+  const speedMult =
+    style.motionSpeed === 'fast' ? 1.45 : style.motionSpeed === 'slow' ? 0.72 : 1.0;
+
+  interface MeasuredStairWord {
+    token: StairToken;
+    display: string;
+    fontStr: string;
+    fontSize: number;
+    width: number;
+    color: string;
+    trackPx: number;
+  }
+  interface MeasuredStairRow {
+    items: MeasuredStairWord[];
+    totalW: number;
+    rowH: number;
+  }
+
+  const measuredRows: MeasuredStairRow[] = rows.map((row) => {
+    const pre = row.map((tk) => {
+      const raw = getText(tk.word);
+      const isDev = DEVANAGARI_RE.test(raw);
+      const isItalic = !isDev && tk.role === 'lead_italic';
+      const baseSz =
+        tk.role === 'hero'
+          ? heroTargetSize
+          : tk.role === 'secondary'
+            ? secTargetSize
+            : isItalic
+              ? italicTargetSize
+              : boldBaseSize;
+      const display = isDev || isItalic ? raw : raw.toUpperCase();
+      const family = isDev
+        ? 'Noto Sans Devanagari'
+        : isItalic
+          ? 'Cormorant Garamond'
+          : boldFont;
+      const weight = isItalic ? 600 : 900;
+      const trackPx = isDev ? 0 : tk.role === 'hero' ? -baseSz * 0.018 : -baseSz * 0.01;
+      ctx.font = `${isItalic ? 'italic ' : ''}${weight} ${baseSz}px "${family}", "Noto Sans Devanagari", sans-serif`;
+      const width = measureTextWithTracking(ctx, display, trackPx);
+      const color =
+        tk.word.wordColor ||
+        (tk.role === 'hero'
+          ? heroColor
+          : tk.role === 'secondary'
+            ? secColor
+            : inkColor);
+      return {tk, display, isItalic, family, weight, baseSz, width, color, trackPx};
+    });
+
+    const spRatio = 0.28;
+    const avgSz = pre.reduce((a, b) => a + b.baseSz, 0) / Math.max(1, pre.length);
+    const rawGap = avgSz * spRatio;
+    const rawRowW =
+      pre.reduce((a, b) => a + b.width, 0) + Math.max(0, pre.length - 1) * rawGap;
+    const fitScale = rawRowW > maxBlockW ? maxBlockW / rawRowW : 1;
+
+    const items: MeasuredStairWord[] = pre.map((p) => {
+      const fs = Math.max(Math.round(24 * scaleBase), Math.round(p.baseSz * fitScale));
+      const trackPx = p.trackPx * fitScale;
+      const fontStr = `${p.isItalic ? 'italic ' : ''}${p.weight} ${fs}px "${p.family}", "Noto Sans Devanagari", sans-serif`;
+      ctx.font = fontStr;
+      return {
+        token: p.tk,
+        display: p.display,
+        fontStr,
+        fontSize: fs,
+        width: measureTextWithTracking(ctx, p.display, trackPx),
+        color: p.color,
+        trackPx,
+      };
+    });
+    const gap = avgSz * spRatio * fitScale;
+    const totalW =
+      items.reduce((a, b) => a + b.width, 0) + Math.max(0, items.length - 1) * gap;
+    const maxFs = Math.max(...items.map((it) => it.fontSize));
+    return {items, totalW, rowH: maxFs * 1.12};
+  });
+
+  const rowGap = Math.round(8 * scaleBase);
+  const totalBlockH =
+    measuredRows.reduce((s, r) => s + r.rowH, 0) +
+    Math.max(0, measuredRows.length - 1) * rowGap;
+
+  const anchorX =
+    w * (typeof style.positionX === 'number' ? Math.max(0.25, Math.min(0.75, style.positionX)) : 0.5);
+  const centerY =
+    h * (typeof style.positionY === 'number' ? Math.max(0.2, Math.min(0.8, style.positionY)) : 0.5);
+
+  const hasEmoji = Boolean(
+    (style.autoEmojiPop || style.autoEmojiLevel !== 'off') && caption.suggestedEmoji,
+  );
+  let cursorY = centerY - totalBlockH / 2;
+
+  measuredRows.forEach((row, rIdx) => {
+    const frac = measuredRows.length <= 1 ? 0.5 : rIdx / (measuredRows.length - 1);
+    const maxSlack = Math.max(0, maxBlockW - row.totalW);
+    // Diagonal editorial staircase progression bounded tightly inside [safePadX, w - safePadX]
+    const desiredLeft =
+      anchorX - maxBlockW / 2 + frac * maxSlack * 0.85;
+    let cx = Math.max(safePadX, Math.min(w - safePadX - row.totalW, desiredLeft));
+    const spW =
+      row.items.length > 1
+        ? (row.totalW - row.items.reduce((s, it) => s + it.width, 0)) / (row.items.length - 1)
+        : 0;
+    const rowMidY = cursorY + row.rowH / 2;
+
+    row.items.forEach((item) => {
+      const wt = getWordTimingMs(item.token.word);
+      const elapsed = timeMs - wt.startTimeMs;
+      const started = elapsed >= -50;
+      const prog = started ? easeOutQuart(((elapsed + 50) / 260) * speedMult) : 0;
+      const isActive = isTimeInRangeMs(timeMs, wt.startTimeMs, wt.endTimeMs);
+      const isSpoken = timeMs > wt.endTimeMs;
+      const decay = isActive
+        ? 1
+        : isSpoken
+          ? Math.max(0, 1 - easeOutCubic((timeMs - wt.endTimeMs) / (170 / speedMult)))
+          : 0;
+
+      const baseAlpha =
+        style.motionRevealMode === 'reveal'
+          ? 0
+          : style.motionRevealMode === 'all'
+            ? 0.94
+            : 0.18;
+      const alpha = started ? baseAlpha + (1 - baseAlpha) * prog : baseAlpha;
+      if (alpha > 0.01) {
+        const slideY =
+          style.motionRevealMode === 'all'
+            ? 0
+            : (1 - prog) * (item.token.role === 'hero' ? 18 : 12) * scaleBase;
+        const popScale =
+          item.token.role === 'hero'
+            ? 0.88 + 0.12 * easeOutBack(clamp01(prog), 1.28) + 0.03 * decay
+            : 1 + 0.035 * decay;
+        ctx.save();
+        ctx.globalAlpha *= alpha;
+        ctx.translate(cx + item.width / 2, rowMidY + slideY);
+        ctx.scale(popScale, popScale);
+        ctx.font = item.fontStr;
+        ctx.fillStyle = item.color;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        drawTextWithTracking(ctx, item.display, item.trackPx, 'fill');
+        ctx.restore();
+
+        if (hasEmoji && item.token.role === 'hero' && caption.suggestedEmoji) {
+          const emSz = Math.round(item.fontSize * 0.56);
+          const emX = Math.min(
+            w - safePadX - emSz * 0.4,
+            cx + item.width + emSz * 0.55,
+          );
+          ctx.save();
+          ctx.globalAlpha *= alpha;
+          ctx.font = `${emSz}px "Apple Color Emoji", "Segoe UI Emoji", sans-serif`;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(caption.suggestedEmoji, emX, rowMidY + slideY);
+          ctx.restore();
+        }
+      }
+      cx += item.width + spW;
+    });
+
+    cursorY += row.rowH + rowGap;
+  });
 }

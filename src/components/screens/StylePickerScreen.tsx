@@ -169,28 +169,44 @@ export const StylePickerScreen: React.FC = () => {
                         />
                       </>
                     )}
-                    <div className="relative z-10 flex flex-col items-center justify-center text-center gap-0.5">
-                      {preset.previewLines.map((line, idx) => (
-                        <React.Fragment key={idx}>
-                          <span
-                            style={{
-                              fontFamily: `"${line.fontFamily}", sans-serif`,
-                              color: line.color,
-                            }}
-                            className={`leading-tight block ${line.sizeClass || 'text-sm'} ${
-                              line.italic ? 'italic' : ''
-                            } ${line.uppercase ? 'uppercase' : ''}`}
-                          >
-                            {line.text}
-                          </span>
-                          {line.uppercase && preset.id === 'editorial_shayari' && (
+                    <div
+                      className={`relative z-10 flex flex-col justify-center gap-0.5 w-full ${
+                        preset.id === 'stanza_staircase' ? 'items-stretch px-2' : 'items-center text-center'
+                      }`}
+                    >
+                      {preset.previewLines.map((line, idx) => {
+                        const stairAlign =
+                          preset.id !== 'stanza_staircase'
+                            ? ''
+                            : idx === 0
+                              ? 'text-left pl-1'
+                              : idx === 1
+                                ? 'text-center -translate-x-2'
+                                : idx === 2
+                                  ? 'text-center translate-x-2'
+                                  : 'text-right pr-1';
+                        return (
+                          <React.Fragment key={idx}>
                             <span
-                              aria-hidden="true"
-                              className="block w-20 h-[2px] rounded-full bg-gradient-to-r from-[#BE0E54]/15 via-[#DB2777] to-[#BE0E54]/15 my-0.5"
-                            />
-                          )}
-                        </React.Fragment>
-                      ))}
+                              style={{
+                                fontFamily: `"${line.fontFamily}", sans-serif`,
+                                color: line.color,
+                              }}
+                              className={`leading-tight block ${line.sizeClass || 'text-sm'} ${
+                                line.italic ? 'italic' : ''
+                              } ${line.uppercase ? 'uppercase' : ''} ${stairAlign}`}
+                            >
+                              {line.text}
+                            </span>
+                            {line.uppercase && preset.id === 'editorial_shayari' && (
+                              <span
+                                aria-hidden="true"
+                                className="block w-20 h-[2px] rounded-full bg-gradient-to-r from-[#BE0E54]/15 via-[#DB2777] to-[#BE0E54]/15 my-0.5"
+                              />
+                            )}
+                          </React.Fragment>
+                        );
+                      })}
                     </div>
                   </div>
                   <div className="px-4 py-3 flex items-center justify-between gap-2 border-t border-[#E2E8F0] bg-[#F5F3FF]">

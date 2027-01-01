@@ -143,13 +143,19 @@ export function normalizeCaptionTimings(
     };
   });
 
-  // Ensure the final scene always extends all the way to the end of the audio file
+  // Give the final spoken/sung line a gentle tail hold without stretching over long instrumental outros
   if (Number.isFinite(maxMs) && maxMs > 0 && normalized.length > 0) {
     const lastIdx = normalized.length - 1;
     const lastSeg = normalized[lastIdx];
     const lastEndMs = lastSeg.endTimeMs ?? secToMs(lastSeg.end);
     if (lastEndMs < maxMs) {
-      const extendedEndMs = Math.max(lastSeg.startTimeMs ?? secToMs(lastSeg.start) + 80, maxMs);
+      const gapRemaining = maxMs - lastEndMs;
+      const tailHoldEnd =
+        gapRemaining <= 900 ? maxMs : Math.min(maxMs, lastEndMs + 650);
+      const extendedEndMs = Math.max(
+        (lastSeg.startTimeMs ?? secToMs(lastSeg.start)) + 80,
+        tailHoldEnd,
+      );
       const nextWords = lastSeg.words.map((w, wi) => {
         if (wi !== lastSeg.words.length - 1) return w;
         return {
@@ -347,26 +353,30 @@ export function cleanTranscriptionSegments(
     });
   });
 
-  // Pass 1: Collapse consecutive identical single words (e.g. "hai hai")
+  // Pass 1: Collapse only tight micro-stutter single-word echoes, preserving genuine sung repeats
   const pass1: FlatEntry[] = [];
   for (const entry of flat) {
     const prev = pass1[pass1.length - 1];
     if (prev && entry.key && entry.key === prev.key) {
       const prevTimes = getWordTimingMs(prev.word);
       const currTimes = getWordTimingMs(entry.word);
-      const mergedEnd = Math.max(prevTimes.endTimeMs, currTimes.endTimeMs);
-      prev.word = {
-        ...prev.word,
-        endTimeMs: mergedEnd,
-        end: msToSec(mergedEnd),
-        isKeyword: prev.word.isKeyword || entry.word.isKeyword,
-      };
-      continue;
+      const gapMs = currTimes.startTimeMs - prevTimes.endTimeMs;
+      const currSpanMs = currTimes.endTimeMs - currTimes.startTimeMs;
+      if (gapMs < 100 && currSpanMs < 380) {
+        const mergedEnd = Math.max(prevTimes.endTimeMs, currTimes.endTimeMs);
+        prev.word = {
+          ...prev.word,
+          endTimeMs: mergedEnd,
+          end: msToSec(mergedEnd),
+          isKeyword: prev.word.isKeyword || entry.word.isKeyword,
+        };
+        continue;
+      }
     }
     pass1.push(entry);
   }
 
-  // Pass 2: Collapse consecutive repeated 2-word and 3-word phrase loops (e.g. "hoti hai hoti hai")
+  // Pass 2: Collapse only tight ASR phrase-loop echoes (<110ms gap), preserving repeated chorus lines
   const pass2: FlatEntry[] = [];
   let i = 0;
   while (i < pass1.length) {
@@ -383,21 +393,29 @@ export function cleanTranscriptionSegments(
           }
         }
         if (allMatch) {
-          // Extend the end time of the kept phrase's final word across the collapsed echo
           const keptLast = pass2[pass2.length - 1];
+          const echoFirst = pass1[i];
           const echoLast = pass1[i + phraseLen - 1];
-          const mergedEnd = Math.max(
-            getWordTimingMs(keptLast.word).endTimeMs,
-            getWordTimingMs(echoLast.word).endTimeMs,
-          );
-          keptLast.word = {
-            ...keptLast.word,
-            endTimeMs: mergedEnd,
-            end: msToSec(mergedEnd),
-          };
-          i += phraseLen;
-          skipped = true;
-          break;
+          const gapMs =
+            getWordTimingMs(echoFirst.word).startTimeMs -
+            getWordTimingMs(keptLast.word).endTimeMs;
+          const echoSpanMs =
+            getWordTimingMs(echoLast.word).endTimeMs -
+            getWordTimingMs(echoFirst.word).startTimeMs;
+          if (gapMs < 110 && echoSpanMs < phraseLen * 340) {
+            const mergedEnd = Math.max(
+              getWordTimingMs(keptLast.word).endTimeMs,
+              getWordTimingMs(echoLast.word).endTimeMs,
+            );
+            keptLast.word = {
+              ...keptLast.word,
+              endTimeMs: mergedEnd,
+              end: msToSec(mergedEnd),
+            };
+            i += phraseLen;
+            skipped = true;
+            break;
+          }
         }
       }
     }

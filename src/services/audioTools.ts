@@ -589,13 +589,19 @@ export async function extractAudioForAI(
       uploadMime = inferredMime;
     }
 
-    // Ensure WAV stays under 4.1MB for serverless upload limits by decimating sample rate cleanly
+    // Ensure WAV stays under 4.1MB for serverless upload limits using anti-aliased box-average downsampling
     if (uploadMime === 'audio/wav' && uploadBlob.size > 4.1 * 1024 * 1024 && mono.length > 16000) {
       const targetMaxSamples = Math.floor((4.05 * 1024 * 1024 - 44) / 2);
       const stride = Math.max(2, Math.ceil(mono.length / targetMaxSamples));
-      const decimated = new Float32Array(Math.floor(mono.length / stride));
-      for (let i = 0; i < decimated.length; i++) {
-        decimated[i] = mono[i * stride];
+      const outLen = Math.floor(mono.length / stride);
+      const decimated = new Float32Array(outLen);
+      for (let i = 0; i < outLen; i++) {
+        const base = i * stride;
+        let acc = 0;
+        for (let j = 0; j < stride; j++) {
+          acc += mono[base + j];
+        }
+        decimated[i] = acc / stride;
       }
       const decimatedRate = Math.max(6000, Math.round(offlineSampleRate / stride));
       uploadBlob = encodeMonoWav(decimated, decimatedRate);

@@ -20,6 +20,7 @@ const ENABLE_GEMINI_AUDIO_FALLBACK = true;
 function getAiClient(): GoogleGenAI {
   return new GoogleGenAI({
     apiKey: getServerApiKey(),
+    apiVersion: 'v1beta',
     httpOptions: {
       headers: {'User-Agent': 'aistudio-build'},
       timeout: 35000,
@@ -1062,7 +1063,7 @@ async function enrichSegmentsTextOnlyWithGemini(params: {
 
   const interaction = await ai.interactions.create(
     {
-      model: 'gemini-helium',
+      model: 'gemini-3.5-flash-lite',
       input: prompt,
       system_instruction:
         'You are an expert Hindi, Urdu, and Hinglish shayari/lyric transliterator and spell-checker. Preserve every sceneIndex and exact wordIndex count verbatim.',
@@ -1188,22 +1189,22 @@ async function callDeepgramListen(params: {
   dgUrl.searchParams.set('filler_words', 'false');
 
   if (params.detectLanguage) {
-    dgUrl.searchParams.set('detect_language', 'true');
+    if (params.model === 'nova-3') {
+      dgUrl.searchParams.set('language', 'multi');
+    } else {
+      dgUrl.searchParams.set('detect_language', 'true');
+    }
   } else if (params.languageParam) {
     dgUrl.searchParams.set('language', params.languageParam);
-  }
-
-  if (params.boostPoeticWords) {
-    if (params.model === 'nova-3') {
-      for (const [term] of POETIC_KEYWORDS_BOOST.slice(0, 20)) {
-        dgUrl.searchParams.append('keyterm', term);
-      }
-    } else {
-      for (const [term, boost] of POETIC_KEYWORDS_BOOST) {
-        dgUrl.searchParams.append('keywords', `${term}:${boost}`);
-      }
+    if (params.model === 'nova-3' && params.languageParam === 'multi') {
+      dgUrl.searchParams.append('language_hint', 'hi');
+      dgUrl.searchParams.append('language_hint', 'en');
     }
   }
+
+  // Note: Do not attach static shayari keyterms/keywords to general songs because
+  // forcing unrelated vocabulary increases hallucinations on singing vocals and music.
+  void POETIC_KEYWORDS_BOOST;
 
   console.log(
     `[deepgram] Calling model=${params.model} lang=${params.detectLanguage ? 'auto' : params.languageParam || 'default'} | Content-Type=${params.contentType} | bytes=${params.audioBuffer.byteLength}`,
@@ -1782,23 +1783,91 @@ export async function handleTranscribe(req: ApiRequest, res: ApiResponse): Promi
         });
         deepgramMs = dgResult.deepgramMs;
         dgModelUsed = dgResult.modelUsed;
-        if (
-          dgResult.segments.length > 0 ||
-          !ENABLE_GEMINI_AUDIO_FALLBACK ||
-          !hasGemini
+
+        const dgWords = dgResult.segments.flatMap((s) => s.words || []);
+        const dgWordCount = dgWords.length;
+        const dgChars = dgWords.reduce(
+          (sum, w) => sum + (w.hinglishWord || w.devanagariWord || '').trim().length,
+          0,
+        );
+        const activeSpanSec =
+          activeSegments.length > 0
+            ? Math.max(
+                1,
+                activeSegments.reduce(
+                  (sum, seg) => sum + Math.max(0.2, (seg.endMs - seg.startMs) / 1000),
+                  0,
+                ),
+              )
+            : Math.max(1, totalDurationMs / 1000);
+
+        const langLowerReq = language.toLowerCase();
+        const requestedIndicOrEng =
+          langLowerReq.includes('hinglish') ||
+          langLowerReq.includes('hindi') ||
+          langLowerReq.includes('urdu') ||
+          langLowerReq.includes('english');
+        const dgDetectedCode = (dgResult.detectedLanguage || '').toLowerCase().trim();
+        const unlikelyMisdetectedLang = new Set([
+          'id',
+          'ms',
+          'vi',
+          'tl',
+          'jw',
+          'su',
+          'so',
+          'sw',
+          'et',
+          'lv',
+          'lt',
+          'fi',
+          'da',
+          'no',
+          'sv',
+          'nl',
+          'cy',
+          'af',
+        ]);
+
+        let dgRejectReason = '';
+        if (dgResult.segments.length === 0 || dgWordCount === 0) {
+          dgRejectReason = `Deepgram returned 0 words (audioBytes=${audioBuffer.byteLength})`;
+        } else if (
+          requestedIndicOrEng &&
+          !langLowerReq.includes('detect') &&
+          unlikelyMisdetectedLang.has(dgDetectedCode) &&
+          (dgWordCount <= 10 || dgWordCount / activeSpanSec < 0.45)
         ) {
+          dgRejectReason = `Deepgram likely mis-detected language '${dgDetectedCode}' with only ${dgWordCount} words across ${activeSpanSec.toFixed(1)}s`;
+        } else if (
+          totalDurationMs >= 10_000 &&
+          activeSpanSec >= 6 &&
+          (dgWordCount < 4 || dgWordCount / activeSpanSec < 0.24 || dgChars < 12)
+        ) {
+          dgRejectReason = `Deepgram sparse output (${dgWordCount} words across ${activeSpanSec.toFixed(1)}s vocal span)`;
+        }
+
+        if (!dgRejectReason) {
           parsed = {
             detectedLanguage: dgResult.detectedLanguage,
             segments: dgResult.segments,
           };
           usedEngine = 'deepgram';
           console.log(
-            `[transcribe] Engine active: Deepgram (${dgModelUsed}) — ${deepgramMs}ms (scenes=${dgResult.segments.length})`,
+            `[transcribe] Engine active: Deepgram (${dgModelUsed}) — ${deepgramMs}ms (scenes=${dgResult.segments.length}, words=${dgWordCount})`,
           );
+        } else if (!ENABLE_GEMINI_AUDIO_FALLBACK || !hasGemini) {
+          fallbackReason = dgRejectReason;
+          parsed = {
+            detectedLanguage: dgResult.detectedLanguage,
+            segments: [],
+          };
+          usedEngine = 'deepgram';
+          console.warn(`[transcribe] Rejected low-quality Deepgram output without Gemini fallback: ${dgRejectReason}`);
         } else {
-          fallbackReason = `Deepgram returned 0 words (audioBytes=${audioBuffer.byteLength})`;
+          fallbackReason = dgRejectReason;
           console.warn(
-            `[transcribe] ${fallbackReason}; switching to Gemini fallback (gemini-3.5-flash-lite).`,
+            `[transcribe] ${fallbackReason}; switching to Gemini multimodal audio transcription.`,
           );
         }
       } catch (dgErr: unknown) {
@@ -1828,12 +1897,12 @@ export async function handleTranscribe(req: ApiRequest, res: ApiResponse): Promi
           });
           return;
         }
-        console.warn('[transcribe] Switching to Gemini fallback (gemini-3.5-flash-lite).');
+        console.warn('[transcribe] Switching to Gemini multimodal audio transcription.');
       }
     } else {
       fallbackReason = 'DEEPGRAM_API_KEY not configured on server';
       console.log(
-        '[transcribe] DEEPGRAM_API_KEY missing; using Gemini fallback (gemini-3.5-flash-lite).',
+        '[transcribe] DEEPGRAM_API_KEY missing; using Gemini multimodal audio transcription.',
       );
     }
 
@@ -1842,61 +1911,95 @@ export async function handleTranscribe(req: ApiRequest, res: ApiResponse): Promi
       const fallbackBase64 = audioBase64Cache || audioBuffer.toString('base64');
       const envelopeHint =
         activeSegments.length > 0
-          ? `Acoustic vocal windows (ms): ${activeSegments
+          ? `Acoustic energy windows (ms): ${activeSegments
               .map((w) => `${Math.round(w.startMs)}-${Math.round(w.endMs)}`)
               .join(', ')}.`
-          : `Acoustic energy starts at ${speechStartMs}ms and ends at ${speechEndMs}ms.`;
+          : `Acoustic energy starts around ${speechStartMs}ms and ends around ${speechEndMs}ms.`;
 
       const promptText = [
-        `Listen to the entire audio track (${durationSec.toFixed(2)}s, ${totalDurationMs}ms total) — including singing, rap, shayari, or speech over music.`,
-        `Transcribe EVERY spoken or sung word verbatim from 0ms to ${totalDurationMs}ms into consecutive balanced kinetic caption scenes of 3–${Math.max(4, Math.min(8, wordsPerScene))} words each. Never stop after Scene 1, never drop repeated lines, and never leave a lone 1–2 word filler scene.`,
+        `Listen carefully to the entire audio track (${durationSec.toFixed(2)}s, ${totalDurationMs}ms total), separating lead/chorus singing or spoken vocals from background instruments, drums, beats, and noise.`,
+        `Transcribe ONLY real words genuinely sung or spoken by a human voice from 0ms to ${totalDurationMs}ms, grouped into natural lyric scenes of 2–${Math.max(4, Math.min(8, wordsPerScene))} words each.`,
+        `IMPORTANT ACCURACY RULES:`,
+        `- Handle Hindi, Bhojpuri, Punjabi, Urdu, English, and Hinglish code-switching naturally (keep exact regional words as sung; do not translate into another language).`,
+        `- Keep repeated hooks and choruses verbatim with their actual timestamps whenever they are sung again.`,
+        `- Skip pure instrumental sections, intros, outros, beat drops, and unintelligible muffled noise. NEVER invent, guess, or hallucinate random words when vocals cannot be clearly heard.`,
+        `- If the track is purely instrumental or vocals are completely unintelligible noise, return {"detectedLanguage":"unknown","segments":[]}.`,
         envelopeHint,
-        `Target language mode: ${language}.`,
-        `Output exact integer millisecond timestamps (startTimeMs, endTimeMs) within 0..${totalDurationMs}ms. Never invent lyrics for pure silence.`,
-        `Provide BOTH devanagariWord/devanagariText (accurate native script) AND hinglishWord/hinglishText (standard Bollywood/Urdu-Hindi Roman spelling — e.g., yaad, lazzat, mohabbat, ehsaas, qimat, tasveer, saath, pehli, mulaqaat, dhadkan, zindagi, khwaab, ishq).`,
-        `Mark exactly 1 meaningful emotional/content hero word per scene with isKeyword: true (never filler words like hai, hain, hoti, hota, tha, thi, ki, ka, ke, ko, mein, me, se, ne, ek, toh, bhi, aur, par, nahi, na, ye, yeh, wo, woh).`,
+        `User language preference: ${language}.`,
+        `Output accurate integer millisecond timestamps (startTimeMs, endTimeMs) within 0..${totalDurationMs}ms aligned to when each sung/spoken word begins and ends.`,
+        `Provide BOTH devanagariWord/devanagariText (native script when Indic, or exact word for English) AND hinglishWord/hinglishText (natural Romanized phonetic spelling).`,
+        `Mark 1 meaningful content/hook word per scene with isKeyword: true (never filler words like hai, hain, ki, ka, ke, ko, mein, me, se, ne, ek, toh, bhi, aur, par, nahi, na, ye, yeh, wo, woh, the, a, is, in, on).`,
         autoEmoji
-          ? `Assign relevant emojis briefly on key words or suggestedEmoji.`
+          ? `Assign 1 relevant emoji on key scenes via suggestedEmoji.`
           : `Omit emojis (empty string).`,
       ].join('\n');
 
       const audioAi = getAudioAiClient();
-      const interaction = await withServerTimeout(
-        audioAi.interactions.create(
-          {
-            model: 'gemini-3.5-flash-lite',
-            input: [
-              {
-                type: 'audio',
-                mime_type: mimeType,
-                data: fallbackBase64,
-              },
-              {
+      const runGeminiAudioModel = async (modelName: string, timeoutMs: number) => {
+        const interaction = await withServerTimeout(
+          audioAi.interactions.create(
+            {
+              model: modelName,
+              input: [
+                {
+                  type: 'audio',
+                  mime_type: mimeType,
+                  data: fallbackBase64,
+                },
+                {
+                  type: 'text',
+                  text: promptText,
+                },
+              ],
+              system_instruction:
+                'You are an expert multilingual music, shayari, and speech lyric transcriber (Hindi, Hinglish, Bhojpuri, Punjabi, Urdu, English). Transcribe only real audible lyrics with accurate millisecond word timestamps. Never hallucinate words for instrumental sections or unclear noise; return an empty segments array if no recognizable vocals are present.',
+              response_format: {
                 type: 'text',
-                text: promptText,
+                mime_type: 'application/json',
+                schema: TRANSCRIBE_SCHEMA,
               },
-            ],
-            system_instruction:
-              'You are an expert multilingual music & speech lyric transcriber. Transcribe real sung/spoken words accurately with millisecond word timestamps; return an empty segments array only if the audio is genuinely silent or purely instrumental.',
-            response_format: {
-              type: 'text',
-              mime_type: 'application/json',
-              schema: TRANSCRIBE_SCHEMA,
+              store: false,
             },
-            store: false,
-          },
-          NO_RETRY_REQUEST_OPTS,
-        ),
-        25_000,
-        'Gemini audio fallback',
-      );
+            NO_RETRY_REQUEST_OPTS,
+          ),
+          timeoutMs,
+          `Gemini audio transcription (${modelName})`,
+        );
+        const raw = extractJsonText(interaction.output_text || '{}');
+        return JSON.parse(raw) as NonNullable<typeof parsed>;
+      };
+
+      try {
+        parsed = await runGeminiAudioModel('gemini-3.5-flash-lite', 22_000);
+      } catch (liteErr: unknown) {
+        console.warn(
+          `[transcribe] gemini-3.5-flash-lite failed (${liteErr instanceof Error ? liteErr.message : String(liteErr)}); retrying with gemini-3.8-flash.`,
+        );
+        parsed = await runGeminiAudioModel('gemini-3.8-flash', 20_000);
+      }
+
+      if (
+        (!parsed?.segments || parsed.segments.length === 0) &&
+        totalDurationMs >= 5000 &&
+        Date.now() - reqStartMs < 24_000
+      ) {
+        try {
+          console.log('[transcribe] gemini-3.5-flash-lite returned 0 segments; retrying once with gemini-3.8-flash.');
+          const retryParsed = await runGeminiAudioModel('gemini-3.8-flash', 20_000);
+          if (retryParsed?.segments && retryParsed.segments.length > 0) {
+            parsed = retryParsed;
+          }
+        } catch (retryErr: unknown) {
+          console.warn(
+            `[transcribe] gemini-3.8-flash retry warning: ${retryErr instanceof Error ? retryErr.message : String(retryErr)}`,
+          );
+        }
+      }
 
       fallbackMs = Date.now() - fbStart;
       console.log(
-        `[timing] Gemini fallback (gemini-3.5-flash-lite) call: ${fallbackMs}ms`,
+        `[timing] Gemini audio transcription finished in ${fallbackMs}ms (scenes=${parsed?.segments?.length || 0})`,
       );
-      const raw = extractJsonText(interaction.output_text || '{}');
-      parsed = JSON.parse(raw);
       usedEngine = 'gemini';
     }
 
@@ -2048,7 +2151,10 @@ export async function handleTranscribe(req: ApiRequest, res: ApiResponse): Promi
     const dedupedPass1: FlatServerWord[] = [];
     for (const entry of flatEntries) {
       const prev = dedupedPass1[dedupedPass1.length - 1];
-      if (prev && entry.key && entry.key === prev.key) {
+      const gapMs = prev ? entry.word.startTimeMs - prev.word.endTimeMs : Number.POSITIVE_INFINITY;
+      const echoDurationMs = entry.word.endTimeMs - entry.word.startTimeMs;
+      // Only collapse micro-stutter ASR echoes (<100ms gap and brief duplicate token), preserving real repeated sung words/hooks
+      if (prev && entry.key && entry.key === prev.key && gapMs < 100 && echoDurationMs < 380) {
         const mergedEnd = Math.max(prev.word.endTimeMs, entry.word.endTimeMs);
         prev.word = {
           ...prev.word,
@@ -2076,16 +2182,22 @@ export async function handleTranscribe(req: ApiRequest, res: ApiResponse): Promi
           }
           if (match) {
             const keptLast = dedupedPass2[dedupedPass2.length - 1];
+            const echoFirst = dedupedPass1[dIdx];
             const echoLast = dedupedPass1[dIdx + phraseLen - 1];
-            const mergedEnd = Math.max(keptLast.word.endTimeMs, echoLast.word.endTimeMs);
-            keptLast.word = {
-              ...keptLast.word,
-              endTimeMs: mergedEnd,
-              end: Number((mergedEnd / 1000).toFixed(3)),
-            };
-            dIdx += phraseLen;
-            skipped = true;
-            break;
+            const phraseGapMs = echoFirst.word.startTimeMs - keptLast.word.endTimeMs;
+            const echoSpanMs = echoLast.word.endTimeMs - echoFirst.word.startTimeMs;
+            // Preserve genuine repeated chorus phrases; collapse only tight ASR loop artifacts (<110ms gap, short span)
+            if (phraseGapMs < 110 && echoSpanMs < phraseLen * 340) {
+              const mergedEnd = Math.max(keptLast.word.endTimeMs, echoLast.word.endTimeMs);
+              keptLast.word = {
+                ...keptLast.word,
+                endTimeMs: mergedEnd,
+                end: Number((mergedEnd / 1000).toFixed(3)),
+              };
+              dIdx += phraseLen;
+              skipped = true;
+              break;
+            }
           }
         }
       }
@@ -2138,8 +2250,30 @@ export async function handleTranscribe(req: ApiRequest, res: ApiResponse): Promi
     const engineLabel =
       usedEngine === 'deepgram'
         ? `Deepgram (${dgModelUsed})`
-        : 'Gemini Fallback (gemini-3.5-flash-lite)';
+        : 'Gemini Audio (gemini-3.5-flash-lite)';
     res.setHeader('X-Transcribe-Engine', usedEngine);
+
+    if (segments.length === 0) {
+      console.warn(
+        `[transcribe] No clear vocals recognized after ${serverTotalMs}ms (engine=${usedEngine}, deepgramMs=${deepgramMs}, fallbackMs=${fallbackMs})`,
+      );
+      sendJson(res, 422, {
+        error:
+          'Vocals could not be recognized clearly in this audio. The track may be purely instrumental, muted, or vocals may be buried under loud music. Try a clearer vocal clip or shorter chorus section.',
+        code: 'UNRECOGNIZED_VOCALS',
+        detectedLanguage: parsed?.detectedLanguage || language,
+        engine: usedEngine,
+        engineLabel,
+        timings: {
+          deepgramMs,
+          fallbackMs,
+          serverTotalMs,
+        },
+        ...(fallbackReason ? {fallbackReason} : {}),
+        segments: [],
+      });
+      return;
+    }
 
     console.log(
       `[timing] /api/transcribe finished in ${serverTotalMs}ms (engine=${usedEngine}, deepgramMs=${deepgramMs}, fallbackMs=${fallbackMs}, scenes=${segments.length})`,
@@ -2213,7 +2347,7 @@ export async function handleTransliterate(req: ApiRequest, res: ApiResponse): Pr
     const interaction = await withRetry(() =>
       ai.interactions.create(
         {
-          model: 'gemini-helium',
+          model: 'gemini-3.5-flash-lite',
           input: instructionText,
           system_instruction:
             'Preserve exact IDs. Output accurate, creator-friendly translations/transliterations without altering timing or meaning.',

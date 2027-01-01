@@ -2205,28 +2205,44 @@ export const SceneEditorScreen: React.FC<SceneEditorScreenProps> = ({
                               />
                             </>
                           )}
-                          <div className="relative z-10 flex flex-col items-center justify-center text-center gap-0.5">
-                            {preset.previewLines.map((ln, idx) => (
-                              <React.Fragment key={idx}>
-                                <span
-                                  style={{
-                                    fontFamily: `"${ln.fontFamily}", sans-serif`,
-                                    color: ln.color,
-                                  }}
-                                  className={`leading-tight truncate max-w-full ${
-                                    ln.uppercase ? 'text-base font-black uppercase' : 'text-[11px] font-medium'
-                                  } ${ln.italic ? 'italic' : ''}`}
-                                >
-                                  {ln.text}
-                                </span>
-                                {ln.uppercase && preset.id === 'editorial_shayari' && (
+                          <div
+                            className={`relative z-10 flex flex-col justify-center gap-0.5 w-full ${
+                              preset.id === 'stanza_staircase' ? 'items-stretch px-1' : 'items-center text-center'
+                            }`}
+                          >
+                            {preset.previewLines.map((ln, idx) => {
+                              const stairAlign =
+                                preset.id !== 'stanza_staircase'
+                                  ? ''
+                                  : idx === 0
+                                    ? 'text-left'
+                                    : idx === 1
+                                      ? 'text-center -translate-x-1'
+                                      : idx === 2
+                                        ? 'text-center translate-x-1.5'
+                                        : 'text-right';
+                              return (
+                                <React.Fragment key={idx}>
                                   <span
-                                    aria-hidden="true"
-                                    className="block w-14 h-[1.5px] rounded-full bg-gradient-to-r from-[#BE0E54]/15 via-[#DB2777] to-[#BE0E54]/15 my-0.5"
-                                  />
-                                )}
-                              </React.Fragment>
-                            ))}
+                                    style={{
+                                      fontFamily: `"${ln.fontFamily}", sans-serif`,
+                                      color: ln.color,
+                                    }}
+                                    className={`leading-tight truncate max-w-full ${
+                                      ln.uppercase ? 'text-base font-black uppercase' : 'text-[11px] font-medium'
+                                    } ${ln.italic ? 'italic' : ''} ${stairAlign}`}
+                                  >
+                                    {ln.text}
+                                  </span>
+                                  {ln.uppercase && preset.id === 'editorial_shayari' && (
+                                    <span
+                                      aria-hidden="true"
+                                      className="block w-14 h-[1.5px] rounded-full bg-gradient-to-r from-[#BE0E54]/15 via-[#DB2777] to-[#BE0E54]/15 my-0.5"
+                                    />
+                                  )}
+                                </React.Fragment>
+                              );
+                            })}
                           </div>
                         </div>
                         <div className="px-3 py-2.5 bg-[#F8FAFC] flex items-center justify-between gap-2 text-xs font-semibold text-[#0F172A]">
