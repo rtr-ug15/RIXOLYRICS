@@ -1,0 +1,6 @@
+{
+  "name": "KineCut",
+  "description": "Mobile-first Kinetic Typography, Auto-Captions, Script-to-Video & Viral Effects Progressive Web App. Free forever. Your keys, your files.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

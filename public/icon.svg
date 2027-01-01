@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="tfGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#8B5CF6"/>
+      <stop offset="100%" stop-color="#06B6D4"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="116" fill="url(#tfGrad)"/>
+  <path d="M138 170h236" stroke="#FFFFFF" stroke-width="46" stroke-linecap="round"/>
+  <path d="M256 170v176" stroke="#FFFFFF" stroke-width="46" stroke-linecap="round"/>
+  <path d="M156 308c24-22 44 22 68 0" stroke="#E0F2FE" stroke-width="20" stroke-linecap="round" fill="none"/>
+  <path d="M294 308c22-22 42 22 64 0" stroke="#E0F2FE" stroke-width="20" stroke-linecap="round" fill="none"/>
+</svg>
