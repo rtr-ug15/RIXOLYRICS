@@ -2134,6 +2134,34 @@ export async function handleTranscribe(req: ApiRequest, res: ApiResponse): Promi
       };
     });
 
+    const maxSceneWords = Math.max(5, Math.min(8, wordsPerScene + 1));
+    const balancedMappedSegments: typeof mappedSegments = [];
+    mappedSegments.forEach((seg) => {
+      if (seg.words.length <= maxSceneWords) {
+        balancedMappedSegments.push(seg);
+        return;
+      }
+      const chunkCount = Math.ceil(seg.words.length / Math.max(4, wordsPerScene));
+      const chunkSize = Math.ceil(seg.words.length / chunkCount);
+      for (let c = 0; c < seg.words.length; c += chunkSize) {
+        const chunkWords = seg.words.slice(c, c + chunkSize);
+        if (chunkWords.length === 0) continue;
+        const cStart = chunkWords[0].startTimeMs;
+        const cEnd = chunkWords[chunkWords.length - 1].endTimeMs;
+        balancedMappedSegments.push({
+          ...seg,
+          id: `${seg.id}_${c}`,
+          startTimeMs: cStart,
+          endTimeMs: cEnd,
+          start: Number((cStart / 1000).toFixed(3)),
+          end: Number((cEnd / 1000).toFixed(3)),
+          hinglishText: chunkWords.map((w) => w.hinglishWord).join(' '),
+          devanagariText: chunkWords.map((w) => w.devanagariWord).join(' '),
+          words: chunkWords,
+        });
+      }
+    });
+
     type MappedWord = (typeof mappedSegments)[number]['words'][number];
     interface FlatServerWord {
       segIdx: number;
@@ -2141,7 +2169,7 @@ export async function handleTranscribe(req: ApiRequest, res: ApiResponse): Promi
       key: string;
     }
     const flatEntries: FlatServerWord[] = [];
-    mappedSegments.forEach((seg, segIdx) => {
+    balancedMappedSegments.forEach((seg, segIdx) => {
       seg.words.forEach((word) => {
         const key = normTokenKey(word.hinglishWord || word.devanagariWord);
         if (key) flatEntries.push({segIdx, word, key});
@@ -2214,7 +2242,7 @@ export async function handleTranscribe(req: ApiRequest, res: ApiResponse): Promi
       groupedClean.set(item.segIdx, list);
     }
 
-    const segments = mappedSegments
+    const segments = balancedMappedSegments
       .map((seg, segIdx) => {
         const cleanWords = groupedClean.get(segIdx) || [];
         if (cleanWords.length === 0) return null;
