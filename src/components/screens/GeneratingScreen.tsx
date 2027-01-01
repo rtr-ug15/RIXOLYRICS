@@ -1,16 +1,17 @@
 import React, {useCallback, useEffect, useRef, useState} from 'react';
-import {AlertCircle, RefreshCw, Sparkles} from 'lucide-react';
+import {AlertCircle, RefreshCw, Sparkles, X} from 'lucide-react';
 import {
+  cancelInFlightTranscription,
   generateAICaptionsFromMedia,
   TranscriptionApiError,
 } from '../../services/transcription';
 import {useEditorStore} from '../../store/useEditorStore';
 
 const STATUS_MESSAGES = [
-  'Listening to every word...',
+  'Preparing audio...',
+  'Uploading & listening to every word...',
   'Syncing word-level timestamps...',
   'Building kinetic scenes...',
-  'Applying your typography look...',
 ];
 
 export const GeneratingScreen: React.FC = () => {
@@ -30,6 +31,7 @@ export const GeneratingScreen: React.FC = () => {
 
   const [progress, setProgress] = useState(4);
   const [elapsedSec, setElapsedSec] = useState(0);
+  const [stageDetail, setStageDetail] = useState<string>('');
   const [errorText, setErrorText] = useState<string | null>(null);
   const [errorMeta, setErrorMeta] = useState<{
     status: number;
@@ -37,31 +39,38 @@ export const GeneratingScreen: React.FC = () => {
     engine?: string;
     fallbackReason?: string;
   } | null>(null);
-  const [errorKind, setErrorKind] = useState<'none' | 'key' | 'quota' | 'other'>('none');
+  const [errorKind, setErrorKind] = useState<'none' | 'key' | 'quota' | 'timeout' | 'other'>('none');
   const [retryCount, setRetryCount] = useState(0);
-  const lastRunRef = useRef(-1);
+  const activeAbortRef = useRef<AbortController | null>(null);
 
   const handleRetry = useCallback(() => {
+    cancelInFlightTranscription();
     setErrorText(null);
     setErrorMeta(null);
     setErrorKind('none');
+    setStageDetail('');
     setProgress(4);
     setElapsedSec(0);
     setRetryCount((c) => c + 1);
   }, []);
 
-  useEffect(() => {
-    if (lastRunRef.current === retryCount) return;
-    lastRunRef.current = retryCount;
+  const handleCancelAndBack = useCallback(() => {
+    activeAbortRef.current?.abort();
+    cancelInFlightTranscription();
+    setScreen('pick_media');
+  }, [setScreen]);
 
+  useEffect(() => {
     let cancelled = false;
+    const controller = new AbortController();
+    activeAbortRef.current = controller;
 
     const run = async () => {
       const startedAt = Date.now();
       const timer = setInterval(() => {
         const secs = (Date.now() - startedAt) / 1000;
         setElapsedSec(Math.floor(secs));
-        // Smooth asymptotic curve (never jumps straight to 86% and stalls)
+        // Smooth asymptotic curve up to 94% while API request runs
         const smoothPct = Math.round(94 * (1 - Math.exp(-secs / 18)));
         setProgress((p) => Math.max(p, Math.min(94, smoothPct)));
       }, 250);
@@ -80,6 +89,14 @@ export const GeneratingScreen: React.FC = () => {
             language: selectedLanguage,
             autoEmoji: captionStyle.autoEmojiPop,
             wordsPerScene,
+            signal: controller.signal,
+            onStage: (stage, detail) => {
+              if (cancelled) return;
+              if (detail) setStageDetail(detail);
+              if (stage === 'preparing') setProgress((p) => Math.max(p, 12));
+              if (stage === 'uploading') setProgress((p) => Math.max(p, 28));
+              if (stage === 'transcribing') setProgress((p) => Math.max(p, 42));
+            },
           });
           if (!res.segments || res.segments.length === 0) {
             throw new Error(
@@ -87,6 +104,7 @@ export const GeneratingScreen: React.FC = () => {
             );
           }
           if (!cancelled) {
+            setStageDetail('Building kinetic scenes...');
             setDetectedSpeechStartSec(res.speechStartSec);
             setCaptions(res.segments);
           }
@@ -97,10 +115,14 @@ export const GeneratingScreen: React.FC = () => {
         clearInterval(timer);
         if (cancelled) return;
         setProgress(100);
-        await saveDraftNow();
+        // Never let IndexedDB storage hang block entering the editor
+        await Promise.race([
+          saveDraftNow(),
+          new Promise<void>((resolve) => setTimeout(resolve, 4000)),
+        ]);
         setTimeout(() => {
           if (!cancelled) setScreen('editor');
-        }, 320);
+        }, 260);
       } catch (err: unknown) {
         clearInterval(timer);
         if (cancelled) return;
@@ -135,6 +157,8 @@ export const GeneratingScreen: React.FC = () => {
           lower.includes('gemini_api_key')
         ) {
           setErrorKind('key');
+        } else if (status === 504 || code === 'TIMEOUT' || lower.includes('timed out')) {
+          setErrorKind('timeout');
         } else {
           setErrorKind('other');
         }
@@ -149,6 +173,11 @@ export const GeneratingScreen: React.FC = () => {
     run();
     return () => {
       cancelled = true;
+      controller.abort();
+      cancelInFlightTranscription();
+      if (activeAbortRef.current === controller) {
+        activeAbortRef.current = null;
+      }
     };
   }, [
     retryCount,
@@ -221,7 +250,7 @@ export const GeneratingScreen: React.FC = () => {
         )}
         <span>{errorText ? 'Needs attention' : 'Generating Kinecutter Magic...'}</span>
       </div>
-      <p className="text-xs text-[#64748B] mt-1.5">
+      <p className="text-xs text-[#64748B] mt-1.5 max-w-xs">
         {errorText
           ? errorKind === 'quota'
             ? `${errorMeta?.engine || 'Transcription'} API rate limit or quota reached`
@@ -230,15 +259,39 @@ export const GeneratingScreen: React.FC = () => {
                 errorMeta?.code?.startsWith('DEEPGRAM')
                 ? 'Deepgram API key missing or invalid (HTTP 401/403)'
                 : 'Server API key is missing or invalid'
-              : `Deepgram transcription error${errorMeta?.status ? ` (HTTP ${errorMeta.status})` : ''}`
-          : flowMode === 'auto_captions' && safeProgress < 45
-            ? 'Turning speech into word-perfect captions...'
-            : STATUS_MESSAGES[statusIdx]}
+              : errorKind === 'timeout'
+                ? 'Server took too long to respond (timed out)'
+                : `Transcription error${errorMeta?.status ? ` (HTTP ${errorMeta.status})` : ''}`
+          : stageDetail
+            ? stageDetail
+            : flowMode === 'auto_captions' && safeProgress < 45
+              ? 'Turning speech into word-perfect captions...'
+              : STATUS_MESSAGES[statusIdx]}
       </p>
       {!errorText && elapsedSec >= 2 && (
         <p className="text-[11px] font-mono text-[#94A3B8] mt-1.5 tabular-nums">
-          {elapsedSec}s elapsed · Longer songs take 20–60s
+          {elapsedSec}s elapsed · Usually takes 5–25s (auto-timeout at 65s)
         </p>
+      )}
+      {!errorText && elapsedSec >= 12 && (
+        <div className="mt-5 flex items-center justify-center gap-2">
+          <button
+            type="button"
+            onClick={handleRetry}
+            className="px-3.5 py-2 rounded-xl bg-[#F5F3FF] border border-[#8B5CF6]/40 text-xs font-semibold text-[#7C3AED] flex items-center gap-1.5"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            <span>Retry</span>
+          </button>
+          <button
+            type="button"
+            onClick={handleCancelAndBack}
+            className="px-3.5 py-2 rounded-xl bg-white border border-[#E2E8F0] text-xs font-semibold text-[#475569] flex items-center gap-1.5"
+          >
+            <X className="w-3.5 h-3.5" />
+            <span>Cancel</span>
+          </button>
+        </div>
       )}
 
       {errorText && (
@@ -260,7 +313,12 @@ export const GeneratingScreen: React.FC = () => {
             <p className="text-[11px] text-rose-800/80 leading-relaxed">
               {errorKind === 'quota'
                 ? 'Wait a moment and retry, or check your Deepgram usage quota.'
-                : 'Check DEEPGRAM_API_KEY in Settings > Secrets (remove any extra spaces/quotes or "Token " prefix), then click Retry.'}
+                : 'Add DEEPGRAM_API_KEY in Vercel Settings > Environment Variables (without quotes or "Token " prefix), redeploy, then click Retry.'}
+            </p>
+          )}
+          {errorKind === 'timeout' && (
+            <p className="text-[11px] text-rose-800/80 leading-relaxed">
+              Tip: Check your internet connection and verify DEEPGRAM_API_KEY is added in Vercel Environment Variables and redeployed.
             </p>
           )}
           <div className="flex flex-col gap-2 pt-1">
@@ -274,7 +332,7 @@ export const GeneratingScreen: React.FC = () => {
             </button>
             <button
               type="button"
-              onClick={() => setScreen('pick_media')}
+              onClick={handleCancelAndBack}
               className="w-full py-2.5 rounded-xl bg-white border border-[#E2E8F0] text-xs font-semibold text-[#0F172A]"
             >
               Upload Different Audio

@@ -69,6 +69,19 @@ let inFlightTranscribe: Promise<{
   speechStartSec: number;
   engine?: string;
 }> | null = null;
+let inFlightController: AbortController | null = null;
+
+export function cancelInFlightTranscription(): void {
+  if (inFlightController) {
+    try {
+      inFlightController.abort(new DOMException('Cancelled by user', 'AbortError'));
+    } catch {
+      inFlightController.abort();
+    }
+    inFlightController = null;
+  }
+  inFlightTranscribe = null;
+}
 
 export async function generateAICaptionsFromMedia(params: {
   sourceUrl: string;
@@ -77,6 +90,8 @@ export async function generateAICaptionsFromMedia(params: {
   language: string;
   autoEmoji: boolean;
   wordsPerScene?: number;
+  signal?: AbortSignal;
+  onStage?: (stage: 'preparing' | 'uploading' | 'transcribing', detail?: string) => void;
 }): Promise<{
   detectedLanguage: string;
   segments: CaptionSegment[];
@@ -84,10 +99,25 @@ export async function generateAICaptionsFromMedia(params: {
   engine?: string;
 }> {
   if (inFlightTranscribe) {
-    return inFlightTranscribe;
+    cancelInFlightTranscription();
   }
 
-  inFlightTranscribe = (async () => {
+  const controller = new AbortController();
+  inFlightController = controller;
+
+  const onExternalAbort = () => {
+    controller.abort(params.signal?.reason || new DOMException('Aborted', 'AbortError'));
+  };
+  if (params.signal) {
+    if (params.signal.aborted) {
+      onExternalAbort();
+    } else {
+      params.signal.addEventListener('abort', onExternalAbort, {once: true});
+    }
+  }
+
+  const runPromise = (async () => {
+    params.onStage?.('preparing', 'Preparing audio file...');
     const {
       audioBlob,
       mimeType,
@@ -102,6 +132,13 @@ export async function generateAICaptionsFromMedia(params: {
       params.durationHintSec || 30,
     );
 
+    if (controller.signal.aborted) {
+      throw new TranscriptionApiError('Transcription cancelled.', 499, 'CANCELLED');
+    }
+
+    const sizeKb = Math.max(1, Math.round(audioBlob.size / 1024));
+    params.onStage?.('uploading', `Sending ${sizeKb} KB audio to transcription server...`);
+
     const qs = new URLSearchParams({
       language: params.language,
       autoEmoji: String(params.autoEmoji),
@@ -114,19 +151,49 @@ export async function generateAICaptionsFromMedia(params: {
       qs.set('filename', params.fileName);
     }
 
+    const timeoutMs = 65_000;
+    let timedOut = false;
+    const timeoutId = setTimeout(() => {
+      timedOut = true;
+      controller.abort(new DOMException('Request timed out', 'AbortError'));
+    }, timeoutMs);
+
     const uploadStart = performance.now();
-    const response = await fetch(`/api/transcribe?${qs.toString()}`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': mimeType || 'application/octet-stream',
-        ...(params.fileName ? {'X-Audio-Filename': params.fileName} : {}),
-        'X-Active-Segments': JSON.stringify(activeSegments.slice(0, 40)),
-      },
-      body: audioBlob,
-    });
+    let response: Response;
+    try {
+      params.onStage?.('transcribing', `Listening & syncing words (${sizeKb} KB)...`);
+      response = await fetch(`/api/transcribe?${qs.toString()}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': mimeType || 'application/octet-stream',
+          ...(params.fileName ? {'X-Audio-Filename': params.fileName} : {}),
+          'X-Active-Segments': JSON.stringify(activeSegments.slice(0, 40)),
+        },
+        body: audioBlob,
+        signal: controller.signal,
+      });
+    } catch (err: unknown) {
+      clearTimeout(timeoutId);
+      if (timedOut) {
+        throw new TranscriptionApiError(
+          'Server transcription timed out after 65s. Please tap Retry or check your API key / network.',
+          504,
+          'TIMEOUT',
+        );
+      }
+      if (controller.signal.aborted) {
+        throw new TranscriptionApiError('Transcription cancelled.', 499, 'CANCELLED');
+      }
+      const netMsg = err instanceof Error ? err.message : 'Network error reaching transcription API.';
+      throw new TranscriptionApiError(netMsg, 502, 'NETWORK_ERROR');
+    } finally {
+      clearTimeout(timeoutId);
+    }
     const roundTripMs = Math.round(performance.now() - uploadStart);
 
-    const data = (await response.json().catch(() => ({}))) as {
+    const respType = (response.headers.get('content-type') || '').toLowerCase();
+    const rawText = await response.text().catch(() => '');
+    let data: {
       detectedLanguage?: string;
       engine?: 'deepgram' | 'gemini';
       engineLabel?: string;
@@ -139,13 +206,26 @@ export async function generateAICaptionsFromMedia(params: {
       segments?: CaptionSegment[];
       error?: string;
       code?: string;
-    };
+    } = {};
+
+    try {
+      data = rawText ? JSON.parse(rawText) : {};
+    } catch {
+      if (respType.includes('text/html') || rawText.trim().startsWith('<!')) {
+        throw new TranscriptionApiError(
+          `Backend API /api/transcribe returned HTML instead of JSON (HTTP ${response.status}). Make sure the server / Vercel API function is deployed properly.`,
+          response.status || 502,
+          'API_ROUTE_HTML',
+        );
+      }
+    }
+
     if (!response.ok) {
       console.warn(
         `[timing] Failed upload+transcribe in ${roundTripMs}ms (decode=${prepTimings.decodeMs}ms, encode=${prepTimings.encodeMs}ms)`,
       );
       throw new TranscriptionApiError(
-        data.error || `AI transcription failed (${response.status}).`,
+        data.error || `AI transcription failed (HTTP ${response.status}).`,
         response.status,
         data.code || 'TRANSCRIBE_ERROR',
         data.engineLabel || data.engine,
@@ -169,10 +249,15 @@ export async function generateAICaptionsFromMedia(params: {
       engine: data.engineLabel || data.engine,
     };
   })().finally(() => {
-    inFlightTranscribe = null;
+    params.signal?.removeEventListener('abort', onExternalAbort);
+    if (inFlightController === controller) {
+      inFlightController = null;
+      inFlightTranscribe = null;
+    }
   });
 
-  return inFlightTranscribe;
+  inFlightTranscribe = runPromise;
+  return runPromise;
 }
 
 export async function transliterateCaptionsBatch(

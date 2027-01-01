@@ -237,6 +237,24 @@ export function inferAudioMimeType(fileName = '', rawMime = ''): string {
   return 'application/octet-stream';
 }
 
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`${label} timed out after ${Math.round(ms / 1000)}s.`));
+    }, ms);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
 export async function probeAudioFile(
   file: File,
   sourceUrl: string,
@@ -261,10 +279,15 @@ export async function probeAudioFile(
     throw new Error('Could not read audio data. The file appears to be empty.');
   }
 
-  const ctx = new AudioCtx();
+  const ctx = AudioCtx ? new AudioCtx() : null;
 
   try {
-    const decoded = await ctx.decodeAudioData(buffer.slice(0));
+    if (!ctx) throw new Error('AudioContext unavailable');
+    const decoded = await withTimeout(
+      ctx.decodeAudioData(buffer.slice(0)),
+      8000,
+      'Audio decoding',
+    );
     if (!decoded || decoded.length === 0 || !Number.isFinite(decoded.duration) || decoded.duration <= 0) {
       throw new Error('Decoded audio has no playable samples.');
     }
@@ -332,7 +355,7 @@ export async function probeAudioFile(
       speechStartSec: 0,
     };
   } finally {
-    await ctx.close().catch(() => {});
+    await ctx?.close().catch(() => {});
   }
 }
 
@@ -428,72 +451,148 @@ export async function extractAudioForAI(
   }
 
   const fetchStart = performance.now();
-  const res = await fetch(sourceUrl);
+  const res = await withTimeout(fetch(sourceUrl), 10000, 'Reading local media');
   const rawBlob = await res.blob();
   const arrayBuffer = await rawBlob.arrayBuffer();
   const fetchMs = Math.round(performance.now() - fetchStart);
   const inferredMime = inferAudioMimeType(fileName, rawBlob.type);
 
+  const safeFallbackResult = (decodeMs: number) => {
+    const safeDur = Math.max(1, durationHintSec || 30);
+    return {
+      audioBlob: new Blob([arrayBuffer], {type: inferredMime}),
+      mimeType: inferredMime,
+      durationSec: safeDur,
+      speechStartSec: 0,
+      speechEndSec: safeDur,
+      activeSegments: [],
+      timings: {fetchMs, decodeMs, encodeMs: 0},
+    };
+  };
+
+  // Fast-path for compact audio files (<= 4MB, e.g. 600KB MP3/M4A/WAV):
+  // Never block on OfflineAudioContext (which can hang on mobile browsers) when we already have raw audio!
+  const isCompactRawAudio =
+    inferredMime.startsWith('audio/') &&
+    inferredMime !== 'application/octet-stream' &&
+    arrayBuffer.byteLength <= 4 * 1024 * 1024;
+
   const AudioCtx =
     window.AudioContext ||
     (window as unknown as {webkitAudioContext: typeof AudioContext}).webkitAudioContext;
+
+  if (!AudioCtx) {
+    return safeFallbackResult(0);
+  }
+
   const ctx = new AudioCtx();
 
   try {
     const decodeStart = performance.now();
     let decoded: AudioBuffer | null = null;
     try {
-      decoded = await ctx.decodeAudioData(arrayBuffer.slice(0));
+      decoded = await withTimeout(
+        ctx.decodeAudioData(arrayBuffer.slice(0)),
+        isCompactRawAudio ? 3500 : 8000,
+        'Audio decode',
+      );
     } catch {
       decoded = null;
     }
     const decodeMs = Math.round(performance.now() - decodeStart);
 
-    // If browser cannot decode (e.g. certain FLAC/M4A/AAC/OGG streams) OR it's a compact raw audio file,
-    // pass the raw audio buffer directly so Deepgram decodes it natively.
+    // If browser cannot decode (or timed out), stream the raw audio directly to the server.
     if (!decoded) {
-      const safeDur = Math.max(1, durationHintSec || 30);
+      return safeFallbackResult(decodeMs);
+    }
+
+    const maxDuration = Math.min(decoded.duration, 180);
+
+    // Fast-path for compact audio files: compute speech envelope directly from channel 0 without OfflineAudioContext!
+    if (isCompactRawAudio && decoded.duration <= 180) {
+      const ch0 = decoded.getChannelData(0);
+      const {speechStartSec, speechEndSec, activeSegments} =
+        detectSpeechEnvelopeFromSamples(ch0, decoded.sampleRate, maxDuration);
+      const uploadBlob = new Blob([arrayBuffer], {type: inferredMime});
+      console.info(
+        `[timing] Audio prep (fast raw): fetch=${fetchMs}ms | decode=${decodeMs}ms | mime=${inferredMime} | size=${(uploadBlob.size / 1024).toFixed(1)}KB`,
+      );
       return {
-        audioBlob: new Blob([arrayBuffer], {type: inferredMime}),
+        audioBlob: uploadBlob,
         mimeType: inferredMime,
-        durationSec: safeDur,
-        speechStartSec: 0,
-        speechEndSec: safeDur,
-        activeSegments: [],
+        durationSec: maxDuration,
+        speechStartSec,
+        speechEndSec,
+        activeSegments,
         timings: {fetchMs, decodeMs, encodeMs: 0},
       };
     }
 
     const encodeStart = performance.now();
     const targetRate = 16000;
-    const maxDuration = Math.min(decoded.duration, 180);
     const frameCount = Math.max(1, Math.floor(maxDuration * targetRate));
-    const offline = new OfflineAudioContext(1, frameCount, targetRate);
-    const source = offline.createBufferSource();
-    source.buffer = decoded;
-    source.connect(offline.destination);
-    source.start(0);
-    const rendered = await offline.startRendering();
-    const mono = rendered.getChannelData(0);
+    let mono: Float32Array;
+    let offlineSampleRate = targetRate;
+    try {
+      const offline = new OfflineAudioContext(1, frameCount, targetRate);
+      const source = offline.createBufferSource();
+      source.buffer = decoded;
+      source.connect(offline.destination);
+      source.start(0);
+      const rendered = await withTimeout(
+        offline.startRendering(),
+        10000,
+        'Audio resampling',
+      );
+      mono = rendered.getChannelData(0);
+    } catch {
+      // If OfflineAudioContext hangs/fails on mobile, fall back to direct channel samples & raw audio
+      mono = decoded.getChannelData(0);
+      offlineSampleRate = decoded.sampleRate;
+      if (inferredMime.startsWith('audio/') && arrayBuffer.byteLength <= 15 * 1024 * 1024) {
+        const env = detectSpeechEnvelopeFromSamples(mono, offlineSampleRate, maxDuration);
+        return {
+          audioBlob: new Blob([arrayBuffer], {type: inferredMime}),
+          mimeType: inferredMime,
+          durationSec: maxDuration,
+          speechStartSec: env.speechStartSec,
+          speechEndSec: env.speechEndSec,
+          activeSegments: env.activeSegments,
+          timings: {fetchMs, decodeMs, encodeMs: 0},
+        };
+      }
+    }
 
     const {speechStartSec, speechEndSec, activeSegments} =
-      detectSpeechEnvelopeFromSamples(mono, targetRate, maxDuration);
+      detectSpeechEnvelopeFromSamples(mono, offlineSampleRate, maxDuration);
 
-    // Prefer passing raw uploaded file directly when already audio/* and <= 20MB (avoids re-encoding artifacts on music)
+    // Prefer passing raw uploaded file directly when already audio/* and <= 4MB (or <= 20MB outside serverless)
     const isRawMusicUpload =
       inferredMime.startsWith('audio/') &&
       inferredMime !== 'application/octet-stream' &&
-      arrayBuffer.byteLength <= 20 * 1024 * 1024 &&
+      arrayBuffer.byteLength <= 4 * 1024 * 1024 &&
       decoded.duration <= 180;
 
-    const uploadBlob = isRawMusicUpload
+    let uploadBlob = isRawMusicUpload
       ? new Blob([arrayBuffer], {type: inferredMime})
-      : encodeMonoWav(mono, targetRate);
-    const uploadMime = isRawMusicUpload ? inferredMime : 'audio/wav';
+      : encodeMonoWav(mono, offlineSampleRate);
+    let uploadMime = isRawMusicUpload ? inferredMime : 'audio/wav';
+
+    // Keep encoded WAV compact if original raw audio is much smaller (e.g. compressed MP3 > 4MB)
+    if (
+      !isRawMusicUpload &&
+      inferredMime.startsWith('audio/') &&
+      uploadBlob.size > arrayBuffer.byteLength &&
+      arrayBuffer.byteLength <= 12 * 1024 * 1024
+    ) {
+      uploadBlob = new Blob([arrayBuffer], {type: inferredMime});
+      uploadMime = inferredMime;
+    }
+
     const encodeMs = Math.round(performance.now() - encodeStart);
 
     console.info(
-      `[timing] Audio prep: fetch=${fetchMs}ms | decode=${decodeMs}ms | encode=${encodeMs}ms | mode=${isRawMusicUpload ? 'raw' : 'wav16k'} | mime=${uploadMime} | size=${(uploadBlob.size / 1024).toFixed(1)}KB`,
+      `[timing] Audio prep: fetch=${fetchMs}ms | decode=${decodeMs}ms | encode=${encodeMs}ms | mode=${uploadMime === inferredMime ? 'raw' : 'wav16k'} | mime=${uploadMime} | size=${(uploadBlob.size / 1024).toFixed(1)}KB`,
     );
 
     return {
