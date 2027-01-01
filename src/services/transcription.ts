@@ -208,6 +208,7 @@ export async function generateAICaptionsFromMedia(params: {
       code?: string;
     } = {};
 
+    let parseFailedText = '';
     try {
       data = rawText ? JSON.parse(rawText) : {};
     } catch {
@@ -218,16 +219,23 @@ export async function generateAICaptionsFromMedia(params: {
           'API_ROUTE_HTML',
         );
       }
+      parseFailedText = rawText.replace(/\s+/g, ' ').trim().slice(0, 180);
     }
 
     if (!response.ok) {
       console.warn(
         `[timing] Failed upload+transcribe in ${roundTripMs}ms (decode=${prepTimings.decodeMs}ms, encode=${prepTimings.encodeMs}ms)`,
       );
+      const fallbackMsg =
+        response.status === 413
+          ? 'Audio file exceeds serverless 4.5 MB upload limit. Please use a shorter clip or compressed MP3.'
+          : parseFailedText
+            ? `Server returned HTTP ${response.status}: ${parseFailedText}`
+            : `AI transcription failed (HTTP ${response.status}).`;
       throw new TranscriptionApiError(
-        data.error || `AI transcription failed (HTTP ${response.status}).`,
+        data.error || fallbackMsg,
         response.status,
-        data.code || 'TRANSCRIBE_ERROR',
+        data.code || (response.status === 413 ? 'PAYLOAD_TOO_LARGE' : 'TRANSCRIBE_ERROR'),
         data.engineLabel || data.engine,
         data.fallbackReason,
       );

@@ -1,6 +1,4 @@
-import 'dotenv/config';
-import express from 'express';
-import path from 'path';
+import type {IncomingMessage, ServerResponse} from 'node:http';
 import {GoogleGenAI} from '@google/genai';
 
 
@@ -691,7 +689,8 @@ function inferAudioContentType(
   filename: string,
   buf: Buffer,
 ): string {
-  const ext = path.extname((filename || '').toLowerCase());
+  const extMatch = (filename || '').toLowerCase().match(/(\.[a-z0-9]+)$/);
+  const ext = extMatch ? extMatch[1] : '';
   const extMap: Record<string, string> = {
     '.mp3': 'audio/mpeg',
     '.wav': 'audio/wav',
@@ -1495,701 +1494,867 @@ function withServerTimeout<T>(promise: Promise<T>, ms: number, label: string): P
   });
 }
 
-export function createApiApp() {
-  const app = express();
-  const rawTranscribeParser = express.raw({
-    type: (req) => {
-      const ct = (req.headers['content-type'] || '').toLowerCase();
-      return !ct.includes('application/json');
-    },
-    limit: '60mb',
-  });
-  app.use('/api/transcribe', (req, res, next) => {
-    // Skip stream parsing if serverless wrapper already provided a Buffer/Uint8Array body
-    if (Buffer.isBuffer(req.body) || req.body instanceof Uint8Array) {
-      return next();
-    }
-    return rawTranscribeParser(req, res, next);
-  });
-  app.use(express.json({limit: '60mb'}));
+export type ApiRequest = IncomingMessage & {
+  body?: unknown;
+  query?: Record<string, unknown>;
+};
 
-  app.get('/api/health', (_req, res) => {
-    const dgKey = getDeepgramApiKey();
-    res.json({
-      ok: true,
-      deepgramConfigured: Boolean(dgKey),
-      deepgramKeyLength: dgKey.length,
-      geminiFallbackEnabled: ENABLE_GEMINI_AUDIO_FALLBACK,
-      aiConfigured: Boolean(dgKey || getServerApiKey()),
+export type ApiResponse = ServerResponse;
+
+const MAX_BODY_BYTES = 60 * 1024 * 1024;
+
+export function sendJson(res: ApiResponse, status: number, payload: unknown): void {
+  res.statusCode = status;
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.end(JSON.stringify(payload));
+}
+
+export function getQueryParams(req: ApiRequest): Record<string, string | undefined> {
+  const out: Record<string, string | undefined> = {};
+  if (req.query && typeof req.query === 'object') {
+    for (const [k, v] of Object.entries(req.query)) {
+      if (typeof v === 'string') out[k] = v;
+      else if (Array.isArray(v) && typeof v[0] === 'string') out[k] = v[0];
+    }
+  }
+  try {
+    const parsed = new URL(req.url || '/', 'http://localhost');
+    parsed.searchParams.forEach((v, k) => {
+      if (out[k] === undefined) out[k] = v;
     });
-  });
+  } catch {
+    // ignore malformed URL
+  }
+  return out;
+}
 
-  app.post('/api/transcribe', async (req, res) => {
-    const reqStartMs = Date.now();
-    const dgKey = getDeepgramApiKey();
-    const hasDeepgram = Boolean(dgKey);
-    const hasGemini = Boolean(getServerApiKey());
-
-    if (!hasDeepgram && (!ENABLE_GEMINI_AUDIO_FALLBACK || !hasGemini)) {
-      return res.status(503).json({
-        code: 'DEEPGRAM_KEY_MISSING',
-        engine: 'deepgram',
-        engineLabel: 'Deepgram (nova-2)',
-        fallbackReason: 'process.env.DEEPGRAM_API_KEY is empty or missing on server.',
-        error:
-          'DEEPGRAM_API_KEY is not reaching server.ts (process.env.DEEPGRAM_API_KEY is empty). Check Settings > Secrets and restart/redeploy.',
-      });
+async function readStreamBuffer(req: IncomingMessage): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.byteLength;
+    if (total > MAX_BODY_BYTES) {
+      throw new Error('Payload exceeds 60MB limit.');
     }
+    chunks.push(buf);
+  }
+  return Buffer.concat(chunks);
+}
 
-    const isBinaryBody = Buffer.isBuffer(req.body) || req.body instanceof Uint8Array;
-    const body = (!isBinaryBody && req.body && typeof req.body === 'object' ? req.body : {}) as TranscribeBody;
-    const q = req.query as Record<string, string | undefined>;
-
-    let audioBuffer: Buffer;
-    let audioBase64Cache = '';
-    if (Buffer.isBuffer(req.body)) {
-      audioBuffer = req.body;
-    } else if (req.body instanceof Uint8Array) {
-      audioBuffer = Buffer.from(req.body);
-    } else if (typeof req.body === 'string' && req.body.length > 0) {
-      audioBuffer = Buffer.from(req.body, 'binary');
-    } else {
-      const b64 = typeof body.audioBase64 === 'string' ? body.audioBase64.trim() : '';
-      audioBase64Cache = b64;
-      audioBuffer = b64 ? Buffer.from(b64, 'base64') : Buffer.alloc(0);
-    }
-
-    const rawHeaderMime =
-      typeof req.headers['content-type'] === 'string' ? req.headers['content-type'] : '';
-    const headerFilename =
-      typeof req.headers['x-audio-filename'] === 'string'
-        ? req.headers['x-audio-filename']
-        : typeof q.filename === 'string'
-          ? q.filename
-          : '';
-    const mimeType = isBinaryBody
-      ? (rawHeaderMime.split(';')[0].trim() || 'application/octet-stream')
-      : (typeof body.mimeType === 'string' && body.mimeType
-          ? body.mimeType.split(';')[0].trim()
-          : 'application/octet-stream');
-
-    const language =
-      (typeof q.language === 'string' && q.language) ||
-      (typeof body.language === 'string' && body.language) ||
-      'Hinglish (Hindi -> Roman)';
-    const autoEmoji =
-      q.autoEmoji !== undefined ? q.autoEmoji !== 'false' : body.autoEmoji !== false;
-    const durCandidate = Number(q.durationSec ?? body.durationSec);
-    const durationSec = durCandidate > 0 ? durCandidate : 30;
-    const speechStartSec = Math.max(
-      0,
-      Number(q.speechStartSec ?? body.speechStartSec) || 0,
-    );
-    const speechEndCandidate = Number(q.speechEndSec ?? body.speechEndSec);
-    const speechEndSec =
-      speechEndCandidate > speechStartSec
-        ? Math.min(durationSec, speechEndCandidate)
-        : durationSec;
-
-    let activeSegmentsRaw: unknown = body.activeSegments;
-    const headerSegments = req.headers['x-active-segments'];
-    if (!activeSegmentsRaw && typeof headerSegments === 'string' && headerSegments.trim()) {
+async function readBodyBuffer(req: ApiRequest): Promise<{
+  rawBuffer: Buffer;
+  jsonBody: Record<string, unknown> | null;
+}> {
+  const b = req.body;
+  if (Buffer.isBuffer(b)) {
+    return {rawBuffer: b, jsonBody: null};
+  }
+  if (b instanceof Uint8Array) {
+    return {rawBuffer: Buffer.from(b), jsonBody: null};
+  }
+  if (typeof b === 'string') {
+    const ct = String(req.headers['content-type'] || '').toLowerCase();
+    if (ct.includes('application/json')) {
       try {
-        activeSegmentsRaw = JSON.parse(headerSegments);
+        const parsed = JSON.parse(b);
+        return {
+          rawBuffer: Buffer.alloc(0),
+          jsonBody: parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {},
+        };
       } catch {
-        activeSegmentsRaw = [];
+        return {rawBuffer: Buffer.from(b, 'utf8'), jsonBody: null};
       }
     }
-    const activeSegments = Array.isArray(activeSegmentsRaw)
-      ? activeSegmentsRaw
-          .filter(
-            (seg): seg is {startMs: number; endMs: number} =>
-              Boolean(seg) &&
-              typeof seg.startMs === 'number' &&
-              typeof seg.endMs === 'number' &&
-              seg.endMs > seg.startMs,
-          )
-          .slice(0, 60)
-      : [];
+    return {rawBuffer: Buffer.from(b, 'binary'), jsonBody: null};
+  }
+  if (b && typeof b === 'object') {
+    return {rawBuffer: Buffer.alloc(0), jsonBody: b as Record<string, unknown>};
+  }
 
-    const wordsCandidate = Number(q.wordsPerScene ?? body.wordsPerScene);
-    const wordsPerScene = wordsCandidate > 1 ? Math.min(10, wordsCandidate) : 6;
+  // req.body was not pre-parsed (standard IncomingMessage stream in Node & @vercel/node binary uploads)
+  if (req.readableEnded) {
+    return {rawBuffer: Buffer.alloc(0), jsonBody: null};
+  }
 
-    if (!audioBuffer || audioBuffer.byteLength === 0) {
-      return res.status(400).json({error: 'Missing or empty audio payload.'});
-    }
-
+  const rawBuffer = await readStreamBuffer(req);
+  const ct = String(req.headers['content-type'] || '').toLowerCase();
+  if (ct.includes('application/json') && rawBuffer.byteLength > 0) {
     try {
-      const totalDurationMs = Math.max(500, Math.round(durationSec * 1000));
-      const speechStartMs = Math.max(0, Math.round(speechStartSec * 1000));
-      const speechEndMs = Math.min(
-        totalDurationMs,
-        Math.max(speechStartMs + 200, Math.round(speechEndSec * 1000)),
-      );
+      const parsed = JSON.parse(rawBuffer.toString('utf8'));
+      return {
+        rawBuffer,
+        jsonBody: parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {},
+      };
+    } catch {
+      return {rawBuffer, jsonBody: {}};
+    }
+  }
+  return {rawBuffer, jsonBody: null};
+}
 
-      let parsed: {
-        detectedLanguage?: string;
-        segments?: Array<{
+export async function handleHealth(req: ApiRequest, res: ApiResponse): Promise<void> {
+  if (req.method === 'OPTIONS') {
+    res.statusCode = 204;
+    res.end();
+    return;
+  }
+  if (req.method && req.method !== 'GET' && req.method !== 'HEAD') {
+    sendJson(res, 405, {error: 'Method not allowed.'});
+    return;
+  }
+  const dgKey = getDeepgramApiKey();
+  sendJson(res, 200, {
+    ok: true,
+    runtime: process.env.VERCEL ? 'vercel-node' : 'node',
+    deepgramConfigured: Boolean(dgKey),
+    deepgramKeyLength: dgKey.length,
+    geminiFallbackEnabled: ENABLE_GEMINI_AUDIO_FALLBACK,
+    aiConfigured: Boolean(dgKey || getServerApiKey()),
+  });
+}
+
+export async function handleTranscribe(req: ApiRequest, res: ApiResponse): Promise<void> {
+  if (req.method === 'OPTIONS') {
+    res.statusCode = 204;
+    res.end();
+    return;
+  }
+  if (req.method && req.method !== 'POST') {
+    sendJson(res, 405, {error: 'Method not allowed. Use POST.'});
+    return;
+  }
+
+  const reqStartMs = Date.now();
+  const dgKey = getDeepgramApiKey();
+  const hasDeepgram = Boolean(dgKey);
+  const hasGemini = Boolean(getServerApiKey());
+
+  if (!hasDeepgram && (!ENABLE_GEMINI_AUDIO_FALLBACK || !hasGemini)) {
+    sendJson(res, 503, {
+      code: 'DEEPGRAM_KEY_MISSING',
+      engine: 'deepgram',
+      engineLabel: 'Deepgram (nova-2)',
+      fallbackReason: 'process.env.DEEPGRAM_API_KEY is empty or missing on server.',
+      error:
+        'DEEPGRAM_API_KEY is not reaching server (process.env.DEEPGRAM_API_KEY is empty). Check Environment Variables and redeploy.',
+    });
+    return;
+  }
+
+  let rawBuffer: Buffer = Buffer.alloc(0);
+  let jsonBody: Record<string, unknown> | null = null;
+  try {
+    const read = await readBodyBuffer(req);
+    rawBuffer = read.rawBuffer;
+    jsonBody = read.jsonBody;
+  } catch (readErr: unknown) {
+    const msg = readErr instanceof Error ? readErr.message : 'Failed to read audio payload.';
+    sendJson(res, 413, {error: msg, code: 'PAYLOAD_ERROR'});
+    return;
+  }
+
+  const isBinaryBody = !jsonBody && rawBuffer.byteLength > 0;
+  const body = (jsonBody || {}) as TranscribeBody;
+  const q = getQueryParams(req);
+
+  let audioBuffer: Buffer;
+  let audioBase64Cache = '';
+  if (isBinaryBody) {
+    audioBuffer = rawBuffer;
+  } else {
+    const b64 = typeof body.audioBase64 === 'string' ? body.audioBase64.trim() : '';
+    audioBase64Cache = b64;
+    audioBuffer = b64 ? Buffer.from(b64, 'base64') : Buffer.alloc(0);
+  }
+
+  const rawHeaderMime =
+    typeof req.headers['content-type'] === 'string' ? req.headers['content-type'] : '';
+  const headerFilename =
+    typeof req.headers['x-audio-filename'] === 'string'
+      ? req.headers['x-audio-filename']
+      : typeof q.filename === 'string'
+        ? q.filename
+        : '';
+  const mimeType = isBinaryBody
+    ? rawHeaderMime.split(';')[0].trim() || 'application/octet-stream'
+    : typeof body.mimeType === 'string' && body.mimeType
+      ? body.mimeType.split(';')[0].trim()
+      : 'application/octet-stream';
+
+  const language =
+    (typeof q.language === 'string' && q.language) ||
+    (typeof body.language === 'string' && body.language) ||
+    'Hinglish (Hindi -> Roman)';
+  const autoEmoji =
+    q.autoEmoji !== undefined ? q.autoEmoji !== 'false' : body.autoEmoji !== false;
+  const durCandidate = Number(q.durationSec ?? body.durationSec);
+  const durationSec = durCandidate > 0 ? durCandidate : 30;
+  const speechStartSec = Math.max(
+    0,
+    Number(q.speechStartSec ?? body.speechStartSec) || 0,
+  );
+  const speechEndCandidate = Number(q.speechEndSec ?? body.speechEndSec);
+  const speechEndSec =
+    speechEndCandidate > speechStartSec
+      ? Math.min(durationSec, speechEndCandidate)
+      : durationSec;
+
+  let activeSegmentsRaw: unknown = body.activeSegments;
+  const headerSegments = req.headers['x-active-segments'];
+  if (!activeSegmentsRaw && typeof headerSegments === 'string' && headerSegments.trim()) {
+    try {
+      activeSegmentsRaw = JSON.parse(headerSegments);
+    } catch {
+      activeSegmentsRaw = [];
+    }
+  }
+  const activeSegments = Array.isArray(activeSegmentsRaw)
+    ? activeSegmentsRaw
+        .filter(
+          (seg): seg is {startMs: number; endMs: number} =>
+            Boolean(seg) &&
+            typeof seg.startMs === 'number' &&
+            typeof seg.endMs === 'number' &&
+            seg.endMs > seg.startMs,
+        )
+        .slice(0, 60)
+    : [];
+
+  const wordsCandidate = Number(q.wordsPerScene ?? body.wordsPerScene);
+  const wordsPerScene = wordsCandidate > 1 ? Math.min(10, wordsCandidate) : 6;
+
+  if (!audioBuffer || audioBuffer.byteLength === 0) {
+    sendJson(res, 400, {error: 'Missing or empty audio payload.', code: 'EMPTY_AUDIO'});
+    return;
+  }
+
+  try {
+    const totalDurationMs = Math.max(500, Math.round(durationSec * 1000));
+    const speechStartMs = Math.max(0, Math.round(speechStartSec * 1000));
+    const speechEndMs = Math.min(
+      totalDurationMs,
+      Math.max(speechStartMs + 200, Math.round(speechEndSec * 1000)),
+    );
+
+    let parsed: {
+      detectedLanguage?: string;
+      segments?: Array<{
+        startTimeMs?: number;
+        endTimeMs?: number;
+        start?: number;
+        end?: number;
+        devanagariText: string;
+        hinglishText: string;
+        suggestedEmoji: string;
+        words: Array<{
+          devanagariWord: string;
+          hinglishWord: string;
           startTimeMs?: number;
           endTimeMs?: number;
           start?: number;
           end?: number;
-          devanagariText: string;
-          hinglishText: string;
-          suggestedEmoji: string;
-          words: Array<{
-            devanagariWord: string;
-            hinglishWord: string;
-            startTimeMs?: number;
-            endTimeMs?: number;
-            start?: number;
-            end?: number;
-            isKeyword: boolean;
-            emoji: string;
-          }>;
+          isKeyword: boolean;
+          emoji: string;
         }>;
-      } | null = null;
-      let usedEngine: 'deepgram' | 'gemini' = 'deepgram';
-      let dgModelUsed: 'nova-3' | 'nova-2' = 'nova-2';
-      let fallbackReason = '';
-      let deepgramMs = 0;
-      let fallbackMs = 0;
+      }>;
+    } | null = null;
+    let usedEngine: 'deepgram' | 'gemini' = 'deepgram';
+    let dgModelUsed: 'nova-3' | 'nova-2' = 'nova-2';
+    let fallbackReason = '';
+    let deepgramMs = 0;
+    let fallbackMs = 0;
 
-      console.log(
-        `[transcribe] Request (${isBinaryBody ? 'binary' : 'json-b64'}, bytes=${audioBuffer.byteLength}, mime=${mimeType}, filename=${headerFilename || 'none'}, dgKey=${hasDeepgram}, geminiKey=${hasGemini})`,
-      );
+    console.log(
+      `[transcribe] Request (${isBinaryBody ? 'binary' : 'json-b64'}, bytes=${audioBuffer.byteLength}, mime=${mimeType}, filename=${headerFilename || 'none'}, dgKey=${hasDeepgram}, geminiKey=${hasGemini})`,
+    );
 
-      // 1. Primary Speech-to-Text Engine: Deepgram (nova-3 with nova-2 fallback, word-level timestamps & utterances)
-      if (hasDeepgram) {
-        try {
-          const dgResult = await transcribeWithDeepgram({
-            audioBuffer,
-            mimeType,
-            filename: headerFilename,
-            language,
-            autoEmoji,
-            wordsPerScene,
-            totalDurationMs,
-          });
-          deepgramMs = dgResult.deepgramMs;
-          dgModelUsed = dgResult.modelUsed;
-          if (
-            dgResult.segments.length > 0 ||
-            !ENABLE_GEMINI_AUDIO_FALLBACK ||
-            !hasGemini
-          ) {
-            parsed = {
-              detectedLanguage: dgResult.detectedLanguage,
-              segments: dgResult.segments,
-            };
-            usedEngine = 'deepgram';
-            console.log(
-              `[transcribe] Engine active: Deepgram (${dgModelUsed}) — ${deepgramMs}ms (scenes=${dgResult.segments.length})`,
-            );
-          } else {
-            fallbackReason = `Deepgram returned 0 words (audioBytes=${audioBuffer.byteLength})`;
-            console.warn(
-              `[transcribe] ${fallbackReason}; switching to Gemini fallback (gemini-3.5-flash-lite).`,
-            );
-          }
-        } catch (dgErr: unknown) {
-          const dgMsg = dgErr instanceof Error ? dgErr.message : String(dgErr);
-          fallbackReason = dgMsg;
-          console.warn(`[transcribe] Deepgram failed (${dgMsg})`);
-          if (!ENABLE_GEMINI_AUDIO_FALLBACK || !hasGemini) {
-            res.setHeader('X-Transcribe-Engine', 'deepgram');
-            if (dgErr instanceof DeepgramApiError) {
-              return res.status(dgErr.status).json({
-                error: dgErr.message,
-                code: dgErr.code,
-                status: dgErr.status,
-                engine: 'deepgram',
-                engineLabel: 'Deepgram (nova-2)',
-                fallbackReason: dgMsg,
-              });
-            }
-            return res.status(502).json({
-              error: dgMsg,
-              code: 'DEEPGRAM_FAILED',
-              status: 502,
+    if (hasDeepgram) {
+      try {
+        const dgResult = await transcribeWithDeepgram({
+          audioBuffer,
+          mimeType,
+          filename: headerFilename,
+          language,
+          autoEmoji,
+          wordsPerScene,
+          totalDurationMs,
+        });
+        deepgramMs = dgResult.deepgramMs;
+        dgModelUsed = dgResult.modelUsed;
+        if (
+          dgResult.segments.length > 0 ||
+          !ENABLE_GEMINI_AUDIO_FALLBACK ||
+          !hasGemini
+        ) {
+          parsed = {
+            detectedLanguage: dgResult.detectedLanguage,
+            segments: dgResult.segments,
+          };
+          usedEngine = 'deepgram';
+          console.log(
+            `[transcribe] Engine active: Deepgram (${dgModelUsed}) — ${deepgramMs}ms (scenes=${dgResult.segments.length})`,
+          );
+        } else {
+          fallbackReason = `Deepgram returned 0 words (audioBytes=${audioBuffer.byteLength})`;
+          console.warn(
+            `[transcribe] ${fallbackReason}; switching to Gemini fallback (gemini-3.5-flash-lite).`,
+          );
+        }
+      } catch (dgErr: unknown) {
+        const dgMsg = dgErr instanceof Error ? dgErr.message : String(dgErr);
+        fallbackReason = dgMsg;
+        console.warn(`[transcribe] Deepgram failed (${dgMsg})`);
+        if (!ENABLE_GEMINI_AUDIO_FALLBACK || !hasGemini) {
+          res.setHeader('X-Transcribe-Engine', 'deepgram');
+          if (dgErr instanceof DeepgramApiError) {
+            sendJson(res, dgErr.status, {
+              error: dgErr.message,
+              code: dgErr.code,
+              status: dgErr.status,
               engine: 'deepgram',
               engineLabel: 'Deepgram (nova-2)',
               fallbackReason: dgMsg,
             });
+            return;
           }
-          console.warn(
-            '[transcribe] Switching to Gemini fallback (gemini-3.5-flash-lite).',
-          );
+          sendJson(res, 502, {
+            error: dgMsg,
+            code: 'DEEPGRAM_FAILED',
+            status: 502,
+            engine: 'deepgram',
+            engineLabel: 'Deepgram (nova-2)',
+            fallbackReason: dgMsg,
+          });
+          return;
         }
-      } else {
-        fallbackReason = 'DEEPGRAM_API_KEY not configured on server';
-        console.log(
-          '[transcribe] DEEPGRAM_API_KEY missing; using Gemini fallback (gemini-3.5-flash-lite).',
-        );
+        console.warn('[transcribe] Switching to Gemini fallback (gemini-3.5-flash-lite).');
       }
+    } else {
+      fallbackReason = 'DEEPGRAM_API_KEY not configured on server';
+      console.log(
+        '[transcribe] DEEPGRAM_API_KEY missing; using Gemini fallback (gemini-3.5-flash-lite).',
+      );
+    }
 
-      // 2. Fallback Engine: Gemini Audio Transcription (active when Deepgram fails or misses music-heavy vocals)
-      if (!parsed && ENABLE_GEMINI_AUDIO_FALLBACK && hasGemini) {
-        const fbStart = Date.now();
-        const fallbackBase64 = audioBase64Cache || audioBuffer.toString('base64');
-        const envelopeHint =
-          activeSegments.length > 0
-            ? `Acoustic vocal windows (ms): ${activeSegments
-                .map((w) => `${Math.round(w.startMs)}-${Math.round(w.endMs)}`)
-                .join(', ')}.`
-            : `Acoustic energy starts at ${speechStartMs}ms and ends at ${speechEndMs}ms.`;
+    if (!parsed && ENABLE_GEMINI_AUDIO_FALLBACK && hasGemini) {
+      const fbStart = Date.now();
+      const fallbackBase64 = audioBase64Cache || audioBuffer.toString('base64');
+      const envelopeHint =
+        activeSegments.length > 0
+          ? `Acoustic vocal windows (ms): ${activeSegments
+              .map((w) => `${Math.round(w.startMs)}-${Math.round(w.endMs)}`)
+              .join(', ')}.`
+          : `Acoustic energy starts at ${speechStartMs}ms and ends at ${speechEndMs}ms.`;
 
-        const promptText = [
-          `Listen to the entire audio track (${durationSec.toFixed(2)}s, ${totalDurationMs}ms total) — including singing, rap, shayari, or speech over music.`,
-          `Transcribe EVERY spoken or sung word verbatim from 0ms to ${totalDurationMs}ms into consecutive balanced kinetic caption scenes of 3–${Math.max(4, Math.min(8, wordsPerScene))} words each. Never stop after Scene 1, never drop repeated lines, and never leave a lone 1–2 word filler scene.`,
-          envelopeHint,
-          `Target language mode: ${language}.`,
-          `Output exact integer millisecond timestamps (startTimeMs, endTimeMs) within 0..${totalDurationMs}ms. Never invent lyrics for pure silence.`,
-          `Provide BOTH devanagariWord/devanagariText (accurate native script) AND hinglishWord/hinglishText (standard Bollywood/Urdu-Hindi Roman spelling — e.g., yaad, lazzat, mohabbat, ehsaas, qimat, tasveer, saath, pehli, mulaqaat, dhadkan, zindagi, khwaab, ishq).`,
-          `Mark exactly 1 meaningful emotional/content hero word per scene with isKeyword: true (never filler words like hai, hain, hoti, hota, tha, thi, ki, ka, ke, ko, mein, me, se, ne, ek, toh, bhi, aur, par, nahi, na, ye, yeh, wo, woh).`,
-          autoEmoji
-            ? `Assign relevant emojis briefly on key words or suggestedEmoji.`
-            : `Omit emojis (empty string).`,
-        ].join('\n');
+      const promptText = [
+        `Listen to the entire audio track (${durationSec.toFixed(2)}s, ${totalDurationMs}ms total) — including singing, rap, shayari, or speech over music.`,
+        `Transcribe EVERY spoken or sung word verbatim from 0ms to ${totalDurationMs}ms into consecutive balanced kinetic caption scenes of 3–${Math.max(4, Math.min(8, wordsPerScene))} words each. Never stop after Scene 1, never drop repeated lines, and never leave a lone 1–2 word filler scene.`,
+        envelopeHint,
+        `Target language mode: ${language}.`,
+        `Output exact integer millisecond timestamps (startTimeMs, endTimeMs) within 0..${totalDurationMs}ms. Never invent lyrics for pure silence.`,
+        `Provide BOTH devanagariWord/devanagariText (accurate native script) AND hinglishWord/hinglishText (standard Bollywood/Urdu-Hindi Roman spelling — e.g., yaad, lazzat, mohabbat, ehsaas, qimat, tasveer, saath, pehli, mulaqaat, dhadkan, zindagi, khwaab, ishq).`,
+        `Mark exactly 1 meaningful emotional/content hero word per scene with isKeyword: true (never filler words like hai, hain, hoti, hota, tha, thi, ki, ka, ke, ko, mein, me, se, ne, ek, toh, bhi, aur, par, nahi, na, ye, yeh, wo, woh).`,
+        autoEmoji
+          ? `Assign relevant emojis briefly on key words or suggestedEmoji.`
+          : `Omit emojis (empty string).`,
+      ].join('\n');
 
-        const audioAi = getAudioAiClient();
-        const interaction = await withServerTimeout(
-          audioAi.interactions.create(
-            {
-              model: 'gemini-3.5-flash-lite',
-              input: [
-                {
-                  type: 'audio',
-                  mime_type: mimeType,
-                  data: fallbackBase64,
-                },
-                {
-                  type: 'text',
-                  text: promptText,
-                },
-              ],
-              system_instruction:
-                'You are an expert multilingual music & speech lyric transcriber. Transcribe real sung/spoken words accurately with millisecond word timestamps; return an empty segments array only if the audio is genuinely silent or purely instrumental.',
-              response_format: {
-                type: 'text',
-                mime_type: 'application/json',
-                schema: TRANSCRIBE_SCHEMA,
+      const audioAi = getAudioAiClient();
+      const interaction = await withServerTimeout(
+        audioAi.interactions.create(
+          {
+            model: 'gemini-3.5-flash-lite',
+            input: [
+              {
+                type: 'audio',
+                mime_type: mimeType,
+                data: fallbackBase64,
               },
-              store: false,
+              {
+                type: 'text',
+                text: promptText,
+              },
+            ],
+            system_instruction:
+              'You are an expert multilingual music & speech lyric transcriber. Transcribe real sung/spoken words accurately with millisecond word timestamps; return an empty segments array only if the audio is genuinely silent or purely instrumental.',
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: TRANSCRIBE_SCHEMA,
             },
-            NO_RETRY_REQUEST_OPTS,
-          ),
-          25_000,
-          'Gemini audio fallback',
-        );
+            store: false,
+          },
+          NO_RETRY_REQUEST_OPTS,
+        ),
+        25_000,
+        'Gemini audio fallback',
+      );
 
-        fallbackMs = Date.now() - fbStart;
-        console.log(
-          `[timing] Gemini fallback (gemini-3.5-flash-lite) call: ${fallbackMs}ms`,
-        );
-        const raw = extractJsonText(interaction.output_text || '{}');
-        parsed = JSON.parse(raw);
-        usedEngine = 'gemini';
-      }
+      fallbackMs = Date.now() - fbStart;
+      console.log(
+        `[timing] Gemini fallback (gemini-3.5-flash-lite) call: ${fallbackMs}ms`,
+      );
+      const raw = extractJsonText(interaction.output_text || '{}');
+      parsed = JSON.parse(raw);
+      usedEngine = 'gemini';
+    }
 
-      // Parse exact millisecond timings WITHOUT cascading forward drift.
-      const rawSegs = parsed?.segments || [];
-      const flatTimed: Array<{segIdx: number; wordIdx: number; startMs: number; endMs: number}> = [];
+    const rawSegs = parsed?.segments || [];
+    const flatTimed: Array<{segIdx: number; wordIdx: number; startMs: number; endMs: number}> = [];
 
-      rawSegs.forEach((seg, segIdx) => {
-        const segStartFallbackMs =
-          typeof seg.startTimeMs === 'number' && Number.isFinite(seg.startTimeMs)
-            ? Math.round(seg.startTimeMs)
-            : Math.round((Number(seg.start) || 0) * 1000);
-        const segWords = seg.words || [];
-        segWords.forEach((w, wordIdx) => {
-          const rawStartMs =
-            typeof w.startTimeMs === 'number' && Number.isFinite(w.startTimeMs)
-              ? Math.round(w.startTimeMs)
-              : typeof w.start === 'number' && Number.isFinite(w.start)
-                ? Math.round(w.start * 1000)
-                : segStartFallbackMs;
-          const rawEndMs =
-            typeof w.endTimeMs === 'number' && Number.isFinite(w.endTimeMs)
-              ? Math.round(w.endTimeMs)
-              : typeof w.end === 'number' && Number.isFinite(w.end)
-                ? Math.round(w.end * 1000)
-                : rawStartMs + 280;
+    rawSegs.forEach((seg, segIdx) => {
+      const segStartFallbackMs =
+        typeof seg.startTimeMs === 'number' && Number.isFinite(seg.startTimeMs)
+          ? Math.round(seg.startTimeMs)
+          : Math.round((Number(seg.start) || 0) * 1000);
+      const segWords = seg.words || [];
+      segWords.forEach((w, wordIdx) => {
+        const rawStartMs =
+          typeof w.startTimeMs === 'number' && Number.isFinite(w.startTimeMs)
+            ? Math.round(w.startTimeMs)
+            : typeof w.start === 'number' && Number.isFinite(w.start)
+              ? Math.round(w.start * 1000)
+              : segStartFallbackMs;
+        const rawEndMs =
+          typeof w.endTimeMs === 'number' && Number.isFinite(w.endTimeMs)
+            ? Math.round(w.endTimeMs)
+            : typeof w.end === 'number' && Number.isFinite(w.end)
+              ? Math.round(w.end * 1000)
+              : rawStartMs + 280;
 
-          const sMs = Math.max(0, Math.min(totalDurationMs - 40, rawStartMs));
-          const eMs = Math.max(sMs + 40, Math.min(totalDurationMs, rawEndMs));
-          flatTimed.push({segIdx, wordIdx, startMs: sMs, endMs: eMs});
-        });
+        const sMs = Math.max(0, Math.min(totalDurationMs - 40, rawStartMs));
+        const eMs = Math.max(sMs + 40, Math.min(totalDurationMs, rawEndMs));
+        flatTimed.push({segIdx, wordIdx, startMs: sMs, endMs: eMs});
       });
+    });
 
-      // Calibrate onset ONLY for Gemini fallback if it forgot an instrumental intro gap (> 450ms);
-      // Deepgram word timestamps are already sample-exact to the audio timeline.
-      if (usedEngine === 'gemini' && flatTimed.length > 0 && speechStartMs > 450) {
-        const firstWordStart = flatTimed[0].startMs;
-        if (firstWordStart < speechStartMs - 350) {
-          const shiftMs = speechStartMs - firstWordStart;
-          const lastWordEnd = flatTimed[flatTimed.length - 1].endMs;
-          const maxSafeShift = Math.max(0, totalDurationMs - lastWordEnd);
-          const appliedShift = Math.min(shiftMs, maxSafeShift);
-          if (appliedShift > 100) {
-            for (const item of flatTimed) {
-              item.startMs = Math.min(totalDurationMs - 40, item.startMs + appliedShift);
-              item.endMs = Math.min(totalDurationMs, Math.max(item.startMs + 40, item.endMs + appliedShift));
+    if (usedEngine === 'gemini' && flatTimed.length > 0 && speechStartMs > 450) {
+      const firstWordStart = flatTimed[0].startMs;
+      if (firstWordStart < speechStartMs - 350) {
+        const shiftMs = speechStartMs - firstWordStart;
+        const lastWordEnd = flatTimed[flatTimed.length - 1].endMs;
+        const maxSafeShift = Math.max(0, totalDurationMs - lastWordEnd);
+        const appliedShift = Math.min(shiftMs, maxSafeShift);
+        if (appliedShift > 100) {
+          for (const item of flatTimed) {
+            item.startMs = Math.min(totalDurationMs - 40, item.startMs + appliedShift);
+            item.endMs = Math.min(totalDurationMs, Math.max(item.startMs + 40, item.endMs + appliedShift));
+          }
+        }
+      }
+    }
+
+    for (let i = 1; i < flatTimed.length; i++) {
+      const prev = flatTimed[i - 1];
+      const curr = flatTimed[i];
+      if (curr.startMs < prev.startMs + 40) {
+        curr.startMs = Math.min(totalDurationMs - 40, prev.startMs + 40);
+      }
+      if (prev.endMs > curr.startMs) {
+        prev.endMs = Math.max(prev.startMs + 40, curr.startMs);
+      }
+      if (curr.endMs < curr.startMs + 40) {
+        curr.endMs = Math.min(totalDurationMs, curr.startMs + 40);
+      }
+    }
+
+    const normTokenKey = (text: string) =>
+      text
+        .toLowerCase()
+        .replace(/[^\p{L}\p{N}]/gu, '')
+        .trim();
+
+    const wantHinglishOut =
+      language.toLowerCase().includes('hinglish') ||
+      (!language.toLowerCase().includes('devanagari') &&
+        !language.toLowerCase().includes('english') &&
+        (language.toLowerCase().includes('hindi') || language.toLowerCase().includes('urdu')));
+
+    let flatIdx = 0;
+    const mappedSegments = rawSegs.map((seg, idx) => {
+      const words = (seg.words || []).map((w, wIdx) => {
+        const t = flatTimed[flatIdx++];
+        const sMs = t ? t.startMs : 0;
+        const eMs = t ? t.endMs : 280;
+        const rawCandidate = w.hinglishWord || w.devanagariWord || '';
+        const cleanHinglish = wantHinglishOut
+          ? transliterateDevanagariWord(rawCandidate)
+          : fixHinglishToken(rawCandidate);
+        const cleanDev =
+          w.devanagariWord && w.devanagariWord !== w.hinglishWord
+            ? w.devanagariWord
+            : cleanHinglish;
+        return {
+          id: `w_${Date.now()}_${idx}_${wIdx}`,
+          devanagariWord: cleanDev,
+          hinglishWord: cleanHinglish,
+          startTimeMs: sMs,
+          endTimeMs: eMs,
+          start: Number((sMs / 1000).toFixed(3)),
+          end: Number((eMs / 1000).toFixed(3)),
+          isKeyword: Boolean(w.isKeyword),
+          sizeMultiplier: w.isKeyword ? 3.2 : 2.0,
+          emoji: w.emoji || '',
+        };
+      });
+      const segStartMs =
+        words[0]?.startTimeMs ??
+        Math.max(
+          0,
+          Math.round(
+            typeof seg.startTimeMs === 'number'
+              ? seg.startTimeMs
+              : (Number(seg.start) || 0) * 1000,
+          ),
+        );
+      const segEndMs =
+        words[words.length - 1]?.endTimeMs ??
+        Math.max(
+          segStartMs + 200,
+          Math.round(
+            typeof seg.endTimeMs === 'number'
+              ? seg.endTimeMs
+              : (Number(seg.end) || 0) * 1000,
+          ),
+        );
+      return {
+        id: `cap_${Date.now()}_${idx}`,
+        startTimeMs: segStartMs,
+        endTimeMs: segEndMs,
+        start: Number((segStartMs / 1000).toFixed(3)),
+        end: Number((segEndMs / 1000).toFixed(3)),
+        devanagariText: seg.devanagariText || seg.hinglishText || '',
+        hinglishText: seg.hinglishText || seg.devanagariText || '',
+        suggestedEmoji: seg.suggestedEmoji || '',
+        words,
+      };
+    });
+
+    type MappedWord = (typeof mappedSegments)[number]['words'][number];
+    interface FlatServerWord {
+      segIdx: number;
+      word: MappedWord;
+      key: string;
+    }
+    const flatEntries: FlatServerWord[] = [];
+    mappedSegments.forEach((seg, segIdx) => {
+      seg.words.forEach((word) => {
+        const key = normTokenKey(word.hinglishWord || word.devanagariWord);
+        if (key) flatEntries.push({segIdx, word, key});
+      });
+    });
+
+    const dedupedPass1: FlatServerWord[] = [];
+    for (const entry of flatEntries) {
+      const prev = dedupedPass1[dedupedPass1.length - 1];
+      if (prev && entry.key && entry.key === prev.key) {
+        const mergedEnd = Math.max(prev.word.endTimeMs, entry.word.endTimeMs);
+        prev.word = {
+          ...prev.word,
+          endTimeMs: mergedEnd,
+          end: Number((mergedEnd / 1000).toFixed(3)),
+          isKeyword: prev.word.isKeyword || entry.word.isKeyword,
+        };
+        continue;
+      }
+      dedupedPass1.push(entry);
+    }
+
+    const dedupedPass2: FlatServerWord[] = [];
+    let dIdx = 0;
+    while (dIdx < dedupedPass1.length) {
+      let skipped = false;
+      for (const phraseLen of [3, 2]) {
+        if (dedupedPass2.length >= phraseLen && dIdx + phraseLen <= dedupedPass1.length) {
+          let match = true;
+          for (let k = 0; k < phraseLen; k++) {
+            if (dedupedPass2[dedupedPass2.length - phraseLen + k].key !== dedupedPass1[dIdx + k].key) {
+              match = false;
+              break;
             }
           }
+          if (match) {
+            const keptLast = dedupedPass2[dedupedPass2.length - 1];
+            const echoLast = dedupedPass1[dIdx + phraseLen - 1];
+            const mergedEnd = Math.max(keptLast.word.endTimeMs, echoLast.word.endTimeMs);
+            keptLast.word = {
+              ...keptLast.word,
+              endTimeMs: mergedEnd,
+              end: Number((mergedEnd / 1000).toFixed(3)),
+            };
+            dIdx += phraseLen;
+            skipped = true;
+            break;
+          }
         }
       }
-
-      // Prevent earlier word overlap from pushing later spoken words forward
-      for (let i = 1; i < flatTimed.length; i++) {
-        const prev = flatTimed[i - 1];
-        const curr = flatTimed[i];
-        if (curr.startMs < prev.startMs + 40) {
-          curr.startMs = Math.min(totalDurationMs - 40, prev.startMs + 40);
-        }
-        if (prev.endMs > curr.startMs) {
-          prev.endMs = Math.max(prev.startMs + 40, curr.startMs);
-        }
-        if (curr.endMs < curr.startMs + 40) {
-          curr.endMs = Math.min(totalDurationMs, curr.startMs + 40);
-        }
+      if (!skipped) {
+        dedupedPass2.push(dedupedPass1[dIdx]);
+        dIdx += 1;
       }
+    }
 
-      const normTokenKey = (text: string) =>
-        text
-          .toLowerCase()
-          .replace(/[^\p{L}\p{N}]/gu, '')
-          .trim();
+    const groupedClean = new Map<number, MappedWord[]>();
+    for (const item of dedupedPass2) {
+      const list = groupedClean.get(item.segIdx) || [];
+      list.push(item.word);
+      groupedClean.set(item.segIdx, list);
+    }
 
-      const wantHinglishOut =
-        language.toLowerCase().includes('hinglish') ||
-        (!language.toLowerCase().includes('devanagari') &&
-          !language.toLowerCase().includes('english') &&
-          (language.toLowerCase().includes('hindi') || language.toLowerCase().includes('urdu')));
-
-      let flatIdx = 0;
-      const mappedSegments = rawSegs.map((seg, idx) => {
-        const words = (seg.words || []).map((w, wIdx) => {
-          const t = flatTimed[flatIdx++];
-          const sMs = t ? t.startMs : 0;
-          const eMs = t ? t.endMs : 280;
-          const rawCandidate = w.hinglishWord || w.devanagariWord || '';
-          const cleanHinglish = wantHinglishOut
-            ? transliterateDevanagariWord(rawCandidate)
-            : fixHinglishToken(rawCandidate);
-          const cleanDev =
-            w.devanagariWord && w.devanagariWord !== w.hinglishWord
-              ? w.devanagariWord
-              : cleanHinglish;
-          return {
-            id: `w_${Date.now()}_${idx}_${wIdx}`,
-            devanagariWord: cleanDev,
-            hinglishWord: cleanHinglish,
-            startTimeMs: sMs,
-            endTimeMs: eMs,
-            start: Number((sMs / 1000).toFixed(3)),
-            end: Number((eMs / 1000).toFixed(3)),
-            isKeyword: Boolean(w.isKeyword),
-            sizeMultiplier: w.isKeyword ? 3.2 : 2.0,
-            emoji: w.emoji || '',
-          };
-        });
-        const segStartMs =
-          words[0]?.startTimeMs ??
-          Math.max(
-            0,
-            Math.round(
-              typeof seg.startTimeMs === 'number'
-                ? seg.startTimeMs
-                : (Number(seg.start) || 0) * 1000,
-            ),
-          );
-        const segEndMs =
-          words[words.length - 1]?.endTimeMs ??
-          Math.max(
-            segStartMs + 200,
-            Math.round(
-              typeof seg.endTimeMs === 'number'
-                ? seg.endTimeMs
-                : (Number(seg.end) || 0) * 1000,
-            ),
-          );
+    const segments = mappedSegments
+      .map((seg, segIdx) => {
+        const cleanWords = groupedClean.get(segIdx) || [];
+        if (cleanWords.length === 0) return null;
+        const segStartMs = cleanWords[0].startTimeMs;
+        const segEndMs = cleanWords[cleanWords.length - 1].endTimeMs;
         return {
-          id: `cap_${Date.now()}_${idx}`,
+          ...seg,
           startTimeMs: segStartMs,
           endTimeMs: segEndMs,
           start: Number((segStartMs / 1000).toFixed(3)),
           end: Number((segEndMs / 1000).toFixed(3)),
-          devanagariText: seg.devanagariText || seg.hinglishText || '',
-          hinglishText: seg.hinglishText || seg.devanagariText || '',
-          suggestedEmoji: seg.suggestedEmoji || '',
-          words,
+          hinglishText: cleanWords.map((w) => w.hinglishWord).join(' '),
+          devanagariText: cleanWords.map((w) => w.devanagariWord).join(' '),
+          words: (() => {
+            const validKeys = cleanWords
+              .map((w, wi) => (w.isKeyword && !isFillerToken(w.hinglishWord) ? wi : -1))
+              .filter((wi) => wi >= 0);
+            const singleKeyIdx =
+              validKeys.length === 1
+                ? validKeys[0]
+                : pickHeuristicKeywordIndex(cleanWords.map((w) => w.hinglishWord));
+            return cleanWords.map((w, wi) => ({
+              ...w,
+              isKeyword: wi === singleKeyIdx,
+              sizeMultiplier: wi === singleKeyIdx ? 3.8 : 2.0,
+            }));
+          })(),
         };
-      });
+      })
+      .filter((seg): seg is NonNullable<typeof seg> => seg !== null);
 
-      // Collapse consecutive duplicate words ("hai hai") & 2-3 word loops ("hoti hai hoti hai")
-      type MappedWord = (typeof mappedSegments)[number]['words'][number];
-      interface FlatServerWord {
-        segIdx: number;
-        word: MappedWord;
-        key: string;
-      }
-      const flatEntries: FlatServerWord[] = [];
-      mappedSegments.forEach((seg, segIdx) => {
-        seg.words.forEach((word) => {
-          const key = normTokenKey(word.hinglishWord || word.devanagariWord);
-          if (key) flatEntries.push({segIdx, word, key});
-        });
-      });
+    const serverTotalMs = Date.now() - reqStartMs;
+    const engineLabel =
+      usedEngine === 'deepgram'
+        ? `Deepgram (${dgModelUsed})`
+        : 'Gemini Fallback (gemini-3.5-flash-lite)';
+    res.setHeader('X-Transcribe-Engine', usedEngine);
 
-      const dedupedPass1: FlatServerWord[] = [];
-      for (const entry of flatEntries) {
-        const prev = dedupedPass1[dedupedPass1.length - 1];
-        if (prev && entry.key && entry.key === prev.key) {
-          const mergedEnd = Math.max(prev.word.endTimeMs, entry.word.endTimeMs);
-          prev.word = {
-            ...prev.word,
-            endTimeMs: mergedEnd,
-            end: Number((mergedEnd / 1000).toFixed(3)),
-            isKeyword: prev.word.isKeyword || entry.word.isKeyword,
-          };
-          continue;
-        }
-        dedupedPass1.push(entry);
-      }
+    console.log(
+      `[timing] /api/transcribe finished in ${serverTotalMs}ms (engine=${usedEngine}, deepgramMs=${deepgramMs}, fallbackMs=${fallbackMs}, scenes=${segments.length})`,
+    );
 
-      const dedupedPass2: FlatServerWord[] = [];
-      let dIdx = 0;
-      while (dIdx < dedupedPass1.length) {
-        let skipped = false;
-        for (const phraseLen of [3, 2]) {
-          if (dedupedPass2.length >= phraseLen && dIdx + phraseLen <= dedupedPass1.length) {
-            let match = true;
-            for (let k = 0; k < phraseLen; k++) {
-              if (dedupedPass2[dedupedPass2.length - phraseLen + k].key !== dedupedPass1[dIdx + k].key) {
-                match = false;
-                break;
-              }
-            }
-            if (match) {
-              const keptLast = dedupedPass2[dedupedPass2.length - 1];
-              const echoLast = dedupedPass1[dIdx + phraseLen - 1];
-              const mergedEnd = Math.max(keptLast.word.endTimeMs, echoLast.word.endTimeMs);
-              keptLast.word = {
-                ...keptLast.word,
-                endTimeMs: mergedEnd,
-                end: Number((mergedEnd / 1000).toFixed(3)),
-              };
-              dIdx += phraseLen;
-              skipped = true;
-              break;
-            }
-          }
-        }
-        if (!skipped) {
-          dedupedPass2.push(dedupedPass1[dIdx]);
-          dIdx += 1;
-        }
-      }
+    sendJson(res, 200, {
+      detectedLanguage: parsed?.detectedLanguage || language,
+      engine: usedEngine,
+      engineLabel,
+      timings: {
+        deepgramMs,
+        fallbackMs,
+        serverTotalMs,
+      },
+      ...(usedEngine === 'gemini' && fallbackReason ? {fallbackReason} : {}),
+      segments,
+    });
+  } catch (err: unknown) {
+    const parsedErr = extractGeminiError(err, 'Transcription request failed.');
+    console.warn(`Transcription API warning (${parsedErr.code}): ${parsedErr.message}`);
+    sendJson(res, parsedErr.status, {
+      error: parsedErr.message,
+      code: parsedErr.code,
+    });
+  }
+}
 
-      const groupedClean = new Map<number, MappedWord[]>();
-      for (const item of dedupedPass2) {
-        const list = groupedClean.get(item.segIdx) || [];
-        list.push(item.word);
-        groupedClean.set(item.segIdx, list);
-      }
+export async function handleTransliterate(req: ApiRequest, res: ApiResponse): Promise<void> {
+  if (req.method === 'OPTIONS') {
+    res.statusCode = 204;
+    res.end();
+    return;
+  }
+  if (req.method && req.method !== 'POST') {
+    sendJson(res, 405, {error: 'Method not allowed. Use POST.'});
+    return;
+  }
+  if (!getServerApiKey()) {
+    sendJson(res, 503, {
+      error: 'GEMINI_API_KEY is not configured in Environment Variables.',
+    });
+    return;
+  }
 
-      const segments = mappedSegments
-        .map((seg, segIdx) => {
-          const cleanWords = groupedClean.get(segIdx) || [];
-          if (cleanWords.length === 0) return null;
-          const segStartMs = cleanWords[0].startTimeMs;
-          const segEndMs = cleanWords[cleanWords.length - 1].endTimeMs;
-          return {
-            ...seg,
-            startTimeMs: segStartMs,
-            endTimeMs: segEndMs,
-            start: Number((segStartMs / 1000).toFixed(3)),
-            end: Number((segEndMs / 1000).toFixed(3)),
-            hinglishText: cleanWords.map((w) => w.hinglishWord).join(' '),
-            devanagariText: cleanWords.map((w) => w.devanagariWord).join(' '),
-            words: (() => {
-              const validKeys = cleanWords
-                .map((w, wi) => (w.isKeyword && !isFillerToken(w.hinglishWord) ? wi : -1))
-                .filter((wi) => wi >= 0);
-              const singleKeyIdx =
-                validKeys.length === 1
-                  ? validKeys[0]
-                  : pickHeuristicKeywordIndex(cleanWords.map((w) => w.hinglishWord));
-              return cleanWords.map((w, wi) => ({
-                ...w,
-                isKeyword: wi === singleKeyIdx,
-                sizeMultiplier: wi === singleKeyIdx ? 3.8 : 2.0,
-              }));
-            })(),
-          };
-        })
-        .filter((seg): seg is NonNullable<typeof seg> => seg !== null);
+  let jsonBody: Record<string, unknown> | null = null;
+  try {
+    const read = await readBodyBuffer(req);
+    jsonBody = read.jsonBody;
+  } catch {
+    jsonBody = null;
+  }
 
-      const serverTotalMs = Date.now() - reqStartMs;
-      const engineLabel =
-        usedEngine === 'deepgram'
-          ? `Deepgram (${dgModelUsed})`
-          : 'Gemini Fallback (gemini-3.5-flash-lite)';
-      res.setHeader('X-Transcribe-Engine', usedEngine);
+  const body = (jsonBody || {}) as TransliterateBody & {targetLanguage?: string};
+  const lines = Array.isArray(body.lines) ? body.lines.slice(0, 60) : [];
+  const targetScript =
+    body.targetScript === 'devanagari' ? 'devanagari' : 'hinglish';
+  const targetLanguage =
+    typeof body.targetLanguage === 'string' ? body.targetLanguage.trim() : '';
 
-      console.log(
-        `[timing] /api/transcribe finished in ${serverTotalMs}ms (engine=${usedEngine}, deepgramMs=${deepgramMs}, fallbackMs=${fallbackMs}, scenes=${segments.length})`,
-      );
+  if (lines.length === 0) {
+    sendJson(res, 400, {error: 'No caption lines supplied.'});
+    return;
+  }
 
-      return res.json({
-        detectedLanguage: parsed?.detectedLanguage || language,
-        engine: usedEngine,
-        engineLabel,
-        timings: {
-          deepgramMs,
-          fallbackMs,
-          serverTotalMs,
-        },
-        ...(usedEngine === 'gemini' && fallbackReason ? {fallbackReason} : {}),
-        segments,
-      });
-    } catch (err: unknown) {
-      const parsedErr = extractGeminiError(err, 'Transcription request failed.');
-      console.warn(`Transcription API warning (${parsedErr.code}): ${parsedErr.message}`);
-      return res.status(parsedErr.status).json({
-        error: parsedErr.message,
-        code: parsedErr.code,
-      });
-    }
-  });
+  try {
+    const instructionText = targetLanguage
+      ? `Translate each caption line naturally into ${targetLanguage}. Put the translated text in BOTH hinglishText (or Romanized script if non-Latin) AND devanagariText (or native script for ${targetLanguage}), highlight 1-2 hook keywords, and suggest 1 relevant emoji.\nLines JSON:\n${JSON.stringify(lines)}`
+      : `Convert each caption line into BOTH natural Hindi Devanagari and creator-friendly Hinglish (Roman Hindi), highlight 1-2 hook keywords, and suggest 1 relevant emoji.\nTarget primary script: ${targetScript}.\nLines JSON:\n${JSON.stringify(lines)}`;
 
-  app.post('/api/transliterate', async (req, res) => {
-    if (!getServerApiKey()) {
-      return res.status(503).json({
-        error: 'GEMINI_API_KEY is not configured in Settings > Secrets.',
-      });
-    }
-
-    const body = (req.body || {}) as TransliterateBody & {targetLanguage?: string};
-    const lines = Array.isArray(body.lines) ? body.lines.slice(0, 60) : [];
-    const targetScript =
-      body.targetScript === 'devanagari' ? 'devanagari' : 'hinglish';
-    const targetLanguage =
-      typeof body.targetLanguage === 'string' ? body.targetLanguage.trim() : '';
-
-    if (lines.length === 0) {
-      return res.status(400).json({error: 'No caption lines supplied.'});
-    }
-
-    try {
-      const instructionText = targetLanguage
-        ? `Translate each caption line naturally into ${targetLanguage}. Put the translated text in BOTH hinglishText (or Romanized script if non-Latin) AND devanagariText (or native script for ${targetLanguage}), highlight 1-2 hook keywords, and suggest 1 relevant emoji.\nLines JSON:\n${JSON.stringify(lines)}`
-        : `Convert each caption line into BOTH natural Hindi Devanagari and creator-friendly Hinglish (Roman Hindi), highlight 1-2 hook keywords, and suggest 1 relevant emoji.\nTarget primary script: ${targetScript}.\nLines JSON:\n${JSON.stringify(lines)}`;
-
-      const ai = getAiClient();
-      const interaction = await withRetry(() =>
-        ai.interactions.create(
-          {
-            model: 'gemini-helium',
-            input: instructionText,
-            system_instruction:
-              'Preserve exact IDs. Output accurate, creator-friendly translations/transliterations without altering timing or meaning.',
-            response_format: {
-              type: 'text',
-              mime_type: 'application/json',
-              schema: TRANSLITERATE_SCHEMA,
-            },
-            store: false,
+    const ai = getAiClient();
+    const interaction = await withRetry(() =>
+      ai.interactions.create(
+        {
+          model: 'gemini-helium',
+          input: instructionText,
+          system_instruction:
+            'Preserve exact IDs. Output accurate, creator-friendly translations/transliterations without altering timing or meaning.',
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: TRANSLITERATE_SCHEMA,
           },
-          NO_RETRY_REQUEST_OPTS,
-        ),
-      );
+          store: false,
+        },
+        NO_RETRY_REQUEST_OPTS,
+      ),
+    );
 
-      const raw = interaction.output_text?.trim() || '{"items":[]}';
-      const parsed = JSON.parse(raw);
-      return res.json(parsed);
-    } catch (err: unknown) {
-      const parsedErr = extractGeminiError(err, 'Transliteration failed.');
-      console.warn(`Transliterate API warning (${parsedErr.code}): ${parsedErr.message}`);
-      return res.status(parsedErr.status).json({
-        error: parsedErr.message,
-        code: parsedErr.code,
-      });
-    }
-  });
+    const raw = interaction.output_text?.trim() || '{"items":[]}';
+    const parsed = JSON.parse(raw);
+    sendJson(res, 200, parsed);
+  } catch (err: unknown) {
+    const parsedErr = extractGeminiError(err, 'Transliteration failed.');
+    console.warn(`Transliterate API warning (${parsedErr.code}): ${parsedErr.message}`);
+    sendJson(res, parsedErr.status, {
+      error: parsedErr.message,
+      code: parsedErr.code,
+    });
+  }
+}
 
-  app.post('/api/tts', async (req, res) => {
-    if (!getServerApiKey()) {
-      return res.status(503).json({
-        error: 'GEMINI_API_KEY is not configured in Settings > Secrets.',
-      });
-    }
+export async function handleTts(req: ApiRequest, res: ApiResponse): Promise<void> {
+  if (req.method === 'OPTIONS') {
+    res.statusCode = 204;
+    res.end();
+    return;
+  }
+  if (req.method && req.method !== 'POST') {
+    sendJson(res, 405, {error: 'Method not allowed. Use POST.'});
+    return;
+  }
+  if (!getServerApiKey()) {
+    sendJson(res, 503, {
+      error: 'GEMINI_API_KEY is not configured in Environment Variables.',
+    });
+    return;
+  }
 
-    const body = (req.body || {}) as TtsBody;
-    const text = typeof body.text === 'string' ? body.text.trim() : '';
-    const voice =
-      typeof body.voice === 'string' && body.voice ? body.voice : 'Kore';
-    const style =
-      typeof body.style === 'string' && body.style
-        ? body.style
-        : 'Expressive, clear short-form video narrator';
+  let jsonBody: Record<string, unknown> | null = null;
+  try {
+    const read = await readBodyBuffer(req);
+    jsonBody = read.jsonBody;
+  } catch {
+    jsonBody = null;
+  }
 
-    if (!text) {
-      return res.status(400).json({error: 'Please enter script text first.'});
-    }
+  const body = (jsonBody || {}) as TtsBody;
+  const text = typeof body.text === 'string' ? body.text.trim() : '';
+  const voice =
+    typeof body.voice === 'string' && body.voice ? body.voice : 'Kore';
+  const style =
+    typeof body.style === 'string' && body.style
+      ? body.style
+      : 'Expressive, clear short-form video narrator';
 
-    try {
-      const audioAi = getAudioAiClient();
-      const interaction = await withRetry(() =>
-        audioAi.interactions.create(
-          {
-            model: 'gemini-3.8-flash-lite-tts',
-            input: [
-              {
-                type: 'text',
-                text: text.slice(0, 1500),
-                annotations: [
-                  {
-                    type: 'speech_metadata',
-                    style,
-                  },
-                ],
-              },
-            ],
-            response_format: {type: 'audio'},
-            generation_config: {
-              speech_config: [
+  if (!text) {
+    sendJson(res, 400, {error: 'Please enter script text first.'});
+    return;
+  }
+
+  try {
+    const audioAi = getAudioAiClient();
+    const interaction = await withRetry(() =>
+      audioAi.interactions.create(
+        {
+          model: 'gemini-3.8-flash-lite-tts',
+          input: [
+            {
+              type: 'text',
+              text: text.slice(0, 1500),
+              annotations: [
                 {
-                  voice,
+                  type: 'speech_metadata',
+                  style,
                 },
               ],
             },
-            store: false,
+          ],
+          response_format: {type: 'audio'},
+          generation_config: {
+            speech_config: [
+              {
+                voice,
+              },
+            ],
           },
-          NO_RETRY_REQUEST_OPTS,
-        ),
-      );
+          store: false,
+        },
+        NO_RETRY_REQUEST_OPTS,
+      ),
+    );
 
-      const audio = interaction.output_audio;
-      if (!audio?.data) {
-        return res.status(502).json({error: 'No audio returned from voice generator.'});
-      }
-
-      return res.json({
-        audioBase64: audio.data,
-        mimeType: audio.mime_type || 'audio/wav',
-      });
-    } catch (err: unknown) {
-      const parsedErr = extractGeminiError(err, 'Text-to-Voice generation failed.');
-      console.warn(`TTS API warning (${parsedErr.code}): ${parsedErr.message}`);
-      return res.status(parsedErr.status).json({
-        error: parsedErr.message,
-        code: parsedErr.code,
-      });
+    const audio = interaction.output_audio;
+    if (!audio?.data) {
+      sendJson(res, 502, {error: 'No audio returned from voice generator.'});
+      return;
     }
-  });
 
-  return app;
+    sendJson(res, 200, {
+      audioBase64: audio.data,
+      mimeType: audio.mime_type || 'audio/wav',
+    });
+  } catch (err: unknown) {
+    const parsedErr = extractGeminiError(err, 'Text-to-Voice generation failed.');
+    console.warn(`TTS API warning (${parsedErr.code}): ${parsedErr.message}`);
+    sendJson(res, parsedErr.status, {
+      error: parsedErr.message,
+      code: parsedErr.code,
+    });
+  }
 }
 
+export async function handleApiDispatch(req: ApiRequest, res: ApiResponse): Promise<void> {
+  let pathname = '/';
+  try {
+    pathname = new URL(req.url || '/', 'http://localhost').pathname;
+  } catch {
+    pathname = '/';
+  }
+  const cleanPath = pathname.replace(/\/+$/, '') || '/';
+  if (cleanPath === '/api/health' || cleanPath === '/api/index' || cleanPath === '/api') {
+    await handleHealth(req, res);
+    return;
+  }
+  if (cleanPath === '/api/transcribe') {
+    await handleTranscribe(req, res);
+    return;
+  }
+  if (cleanPath === '/api/transliterate') {
+    await handleTransliterate(req, res);
+    return;
+  }
+  if (cleanPath === '/api/tts') {
+    await handleTts(req, res);
+    return;
+  }
+  sendJson(res, 404, {error: `Unknown API route: ${cleanPath}`});
+}

@@ -578,15 +578,27 @@ export async function extractAudioForAI(
       : encodeMonoWav(mono, offlineSampleRate);
     let uploadMime = isRawMusicUpload ? inferredMime : 'audio/wav';
 
-    // Keep encoded WAV compact if original raw audio is much smaller (e.g. compressed MP3 > 4MB)
+    // Keep encoded WAV compact if original raw audio is much smaller and fits under 4.1MB
     if (
       !isRawMusicUpload &&
       inferredMime.startsWith('audio/') &&
       uploadBlob.size > arrayBuffer.byteLength &&
-      arrayBuffer.byteLength <= 12 * 1024 * 1024
+      arrayBuffer.byteLength <= 4.1 * 1024 * 1024
     ) {
       uploadBlob = new Blob([arrayBuffer], {type: inferredMime});
       uploadMime = inferredMime;
+    }
+
+    // Ensure WAV stays under 4.1MB for serverless upload limits by decimating sample rate cleanly
+    if (uploadMime === 'audio/wav' && uploadBlob.size > 4.1 * 1024 * 1024 && mono.length > 16000) {
+      const targetMaxSamples = Math.floor((4.05 * 1024 * 1024 - 44) / 2);
+      const stride = Math.max(2, Math.ceil(mono.length / targetMaxSamples));
+      const decimated = new Float32Array(Math.floor(mono.length / stride));
+      for (let i = 0; i < decimated.length; i++) {
+        decimated[i] = mono[i * stride];
+      }
+      const decimatedRate = Math.max(6000, Math.round(offlineSampleRate / stride));
+      uploadBlob = encodeMonoWav(decimated, decimatedRate);
     }
 
     const encodeMs = Math.round(performance.now() - encodeStart);

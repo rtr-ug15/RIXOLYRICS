@@ -1,11 +1,5 @@
-import {createApiApp} from '../serverApp';
+import {handleApiDispatch, type ApiRequest, type ApiResponse} from './_lib/core.js';
 
-export const config = {
-  api: {
-    bodyParser: false,
-  },
-};
-
-const app = createApiApp();
-
-export default app;
+export default async function handler(req: ApiRequest, res: ApiResponse): Promise<void> {
+  await handleApiDispatch(req, res);
+}
