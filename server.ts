@@ -866,18 +866,18 @@ const CLAUSE_BREAK_CONJUNCTIONS = new Set([
 ]);
 
 function splitLongPoeticPhrase(phrase: CleanedTimedWord[]): CleanedTimedWord[][] {
-  if (phrase.length <= 8) return [phrase];
+  if (phrase.length <= 6) return [phrase];
   const out: CleanedTimedWord[][] = [];
   let remaining = phrase;
 
-  while (remaining.length > 8) {
-    // Search for the best natural clause boundary near the balanced middle (index 3..7)
-    const ideal = Math.min(6, Math.ceil(remaining.length / 2));
+  while (remaining.length > 6) {
+    // Search for the best natural clause boundary near the balanced middle (index 2..5)
+    const ideal = Math.min(4, Math.ceil(remaining.length / 2));
     let bestSplit = -1;
     let bestScore = -Infinity;
 
-    const minSplit = 3;
-    const maxSplit = Math.min(remaining.length - 3, 8);
+    const minSplit = 2;
+    const maxSplit = Math.min(remaining.length - 2, 6);
     for (let i = minSplit; i <= maxSplit; i++) {
       const prev = remaining[i - 1];
       const next = remaining[i];
@@ -897,7 +897,7 @@ function splitLongPoeticPhrase(phrase: CleanedTimedWord[]): CleanedTimedWord[][]
     }
 
     if (bestSplit <= 0) {
-      bestSplit = Math.min(6, remaining.length - 3);
+      bestSplit = Math.min(5, remaining.length - 2);
     }
     out.push(remaining.slice(0, bestSplit));
     remaining = remaining.slice(bestSplit);
@@ -988,21 +988,27 @@ function groupDeepgramUtterancesIntoPoeticScenes(
   if (rawPhrases.length === 0) return [];
 
   // Merge any filler-only phrase ("hoti hai", "ki tarah") or tiny 1-2 word orphan into neighbor
+  // without creating bloated >7-word scenes that shrink typography
   const merged: CleanedTimedWord[][] = [];
   for (const phrase of rawPhrases) {
     const tokens = phrase.map((w) => w.hinglishText);
     const isOrphan = phrase.length <= 2 || isFillerOnlyPhrase(tokens);
-    if (isOrphan && merged.length > 0) {
+    if (
+      isOrphan &&
+      merged.length > 0 &&
+      merged[merged.length - 1].length + phrase.length <= 7
+    ) {
       merged[merged.length - 1].push(...phrase);
     } else {
       merged.push([...phrase]);
     }
   }
 
-  // If the very first phrase was filler-only / tiny, merge it forward into phrase #2
+  // If the very first phrase was filler-only / tiny, merge it forward if combined size stays compact
   if (
     merged.length > 1 &&
-    (merged[0].length <= 2 || isFillerOnlyPhrase(merged[0].map((w) => w.hinglishText)))
+    (merged[0].length <= 2 || isFillerOnlyPhrase(merged[0].map((w) => w.hinglishText))) &&
+    merged[0].length + merged[1].length <= 7
   ) {
     const head = merged.shift()!;
     merged[0] = [...head, ...merged[0]];
@@ -1475,7 +1481,7 @@ async function transcribeWithDeepgram(params: {
   };
 }
 
-async function startServer() {
+export function createApiApp() {
   const app = express();
   app.use(
     '/api/transcribe',
@@ -1992,7 +1998,7 @@ async function startServer() {
               return cleanWords.map((w, wi) => ({
                 ...w,
                 isKeyword: wi === singleKeyIdx,
-                sizeMultiplier: wi === singleKeyIdx ? 3.4 : 2.0,
+                sizeMultiplier: wi === singleKeyIdx ? 3.8 : 2.0,
               }));
             })(),
           };
@@ -2158,6 +2164,11 @@ async function startServer() {
     }
   });
 
+  return app;
+}
+
+async function startServer() {
+  const app = createApiApp();
   const httpServer = http.createServer(app);
 
   if (!isProd) {
@@ -2186,4 +2197,6 @@ async function startServer() {
   });
 }
 
-startServer();
+if (!process.env.VERCEL) {
+  startServer();
+}

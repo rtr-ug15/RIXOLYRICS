@@ -474,7 +474,7 @@ export function renderEditorFrame(input: RenderFrameInput): void {
   drawVideoContent();
   ctx.restore();
 
-  // Soft blush-pink aesthetic canvas with glowing drifting bokeh circles
+  // Soft blush-pink bokeh or warm ivory editorial canvas with subtle drifting dots
   const isLightCanvas =
     !activeClip ||
     activeClip.mediaKind === 'solid' ||
@@ -482,6 +482,7 @@ export function renderEditorFrame(input: RenderFrameInput): void {
   if (
     isLightCanvas &&
     (captionStyle.presetId === 'editorial_shayari' ||
+      captionStyle.presetId === 'kinecut_ivory' ||
       captionStyle.presetId === 'editorial' ||
       captionStyle.presetId === 'cinematic' ||
       captionStyle.presetId === 'romantic' ||
@@ -497,6 +498,7 @@ export function renderEditorFrame(input: RenderFrameInput): void {
       time,
       captionStyle.canvasBgColor || '#FFF5F8',
       captionStyle.activeWordColor || '#BE0E54',
+      captionStyle.presetId === 'kinecut_ivory',
     );
   }
 
@@ -775,6 +777,7 @@ function drawEditorialAtmosphere(
   time: number,
   bgColor: string,
   accentColor: string,
+  minimalIvory = false,
 ): void {
   const hex = bgColor.replace('#', '');
   const r = hex.length === 6 ? parseInt(hex.slice(0, 2), 16) : 255;
@@ -783,6 +786,31 @@ function drawEditorialAtmosphere(
   const luma = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
 
   ctx.save();
+  if (minimalIvory) {
+    const ivoryWash = ctx.createLinearGradient(0, 0, w, h);
+    ivoryWash.addColorStop(0, bgColor || '#FAF8F3');
+    ivoryWash.addColorStop(0.55, '#FBF9F4');
+    ivoryWash.addColorStop(1, '#F5F1E8');
+    ctx.fillStyle = ivoryWash;
+    ctx.fillRect(0, 0, w, h);
+
+    // Subtle soft drifting grey-warm dots like KineCut Project_46
+    const minDim = Math.min(w, h);
+    for (let i = 0; i < 8; i++) {
+      const seed = i * 2.17 + 0.9;
+      const dx = ((i * 0.173 + 0.11) % 0.88 + 0.06) * w + Math.sin(time * 0.32 + seed) * w * 0.025;
+      const dy = ((i * 0.291 + 0.15) % 0.82 + 0.09) * h + Math.cos(time * 0.28 + seed) * h * 0.022;
+      const rad = minDim * (0.016 + (i % 3) * 0.008);
+      const sprite = getBokehSprite(186, 180, 168, false);
+      if (sprite) {
+        ctx.globalAlpha = 0.2 + 0.07 * Math.sin(time * 0.7 + seed);
+        ctx.drawImage(sprite, dx - rad, dy - rad, rad * 2, rad * 2);
+      }
+    }
+    ctx.restore();
+    return;
+  }
+
   if (luma >= 0.55) {
     // Soft blush-ivory to petal-pink wash for a luminous editorial feel
     const wash = ctx.createLinearGradient(0, 0, w, h);
@@ -907,7 +935,34 @@ function pickEditorialHeroIndex(words: CaptionWord[], scriptMode: ScriptMode): n
   };
   const isInterior = (idx: number) => words.length < 3 || (idx > 0 && idx < words.length - 1);
 
-  // Score every word: strong preference for emotional poetic keywords, never stop-words
+  // First honor explicit user star / sizeMultiplier emphasis so starred words always render BIG
+  const explicitIndices = words
+    .map((wd, idx) => (wd.isKeyword || (wd.sizeMultiplier ?? 2.0) >= 2.45 ? idx : -1))
+    .filter((idx) => idx >= 0);
+
+  if (explicitIndices.length === 1) {
+    return explicitIndices[0];
+  }
+  if (explicitIndices.length > 1) {
+    const mid = (words.length - 1) / 2;
+    let bestExplicit = explicitIndices[0];
+    let bestExplicitScore = -999;
+    for (const idx of explicitIndices) {
+      const wd = words[idx];
+      const raw = cleanToken(wd);
+      const latin = wd.hinglishWord.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+      const isEmotional = EMOTIONAL_KEYWORDS.has(raw) || EMOTIONAL_KEYWORDS.has(latin);
+      const mult = wd.sizeMultiplier ?? 3.4;
+      const score = mult * 100 + (isEmotional ? 45 : 0) - Math.abs(idx - mid) * 4;
+      if (score > bestExplicitScore) {
+        bestExplicitScore = score;
+        bestExplicit = idx;
+      }
+    }
+    return bestExplicit;
+  }
+
+  // Fallback automatic scoring when no word is explicitly starred
   let bestIdx = -1;
   let bestScore = -999;
   words.forEach((wd, idx) => {
@@ -915,12 +970,10 @@ function pickEditorialHeroIndex(words: CaptionWord[], scriptMode: ScriptMode): n
     const latin = wd.hinglishWord.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
     const isStop = !raw || POETIC_STOP_WORDS.has(raw) || POETIC_STOP_WORDS.has(latin);
     const isEmotional = EMOTIONAL_KEYWORDS.has(raw) || EMOTIONAL_KEYWORDS.has(latin);
-    const isMarked = Boolean(wd.isKeyword || (wd.sizeMultiplier ?? 2.0) >= 2.45);
     const interiorBonus = isInterior(idx) ? 26 : 0;
 
     const score =
       (isEmotional ? 320 : 0) +
-      (isMarked && !isStop ? 180 : 0) +
       (isStop ? -220 : 120) +
       interiorBonus +
       Math.min(raw.length, 14) * 3;
@@ -942,20 +995,30 @@ const PRESET_PAIRING_RULES: Record<string, PresetPairingRule> = {
     heroFont: 'Outfit',
     heroWeight: 900,
     heroUppercase: true,
-    heroScaleBoost: 1.48,
+    heroScaleBoost: 1.68,
     supportFont: 'Cormorant Garamond',
     supportItalic: true,
-    supportScaleBoost: 0.92,
+    supportScaleBoost: 0.9,
+  },
+  kinecut_ivory: {
+    baseFont: 'Playfair Display',
+    heroFont: 'Outfit',
+    heroWeight: 900,
+    heroUppercase: true,
+    heroScaleBoost: 1.75,
+    supportFont: 'Cormorant Garamond',
+    supportItalic: true,
+    supportScaleBoost: 0.88,
   },
   editorial: {
     baseFont: 'Playfair Display',
     heroFont: 'Anton',
     heroWeight: 800,
     heroUppercase: true,
-    heroScaleBoost: 1.32,
+    heroScaleBoost: 1.56,
     supportFont: 'Cormorant Garamond',
     supportItalic: true,
-    supportScaleBoost: 0.94,
+    supportScaleBoost: 0.92,
   },
   cinematic: {
     baseFont: 'Cormorant Garamond',
@@ -1172,6 +1235,7 @@ function renderCaptionOverlay(
     !style.backgroundEnabled &&
     style.captionLines >= 2 &&
     (style.presetId === 'editorial_shayari' ||
+      style.presetId === 'kinecut_ivory' ||
       style.presetId === 'editorial' ||
       style.presetId === 'cinematic' ||
       style.presetId === 'romantic' ||
@@ -1231,7 +1295,7 @@ function renderCaptionOverlay(
         wordWeight = pairing.heroWeight ?? Math.max(700, style.fontWeight);
         if (pairing.heroUppercase !== undefined) uppercase = pairing.heroUppercase;
         if (pairing.heroItalic !== undefined) wordItalic = pairing.heroItalic;
-        boost = pairing.heroScaleBoost ?? 1.18;
+        boost = pairing.heroScaleBoost ?? 1.45;
         heroPillColor = pairing.heroPillColor;
         heroPillTextColor = pairing.heroPillTextColor;
       } else if (pairing.supportFont) {
@@ -1239,10 +1303,10 @@ function renderCaptionOverlay(
         if (pairing.supportItalic !== undefined && !style.italic) {
           wordItalic = pairing.supportItalic;
         }
-        boost = pairing.supportScaleBoost ?? 0.94;
+        boost = pairing.supportScaleBoost ?? 0.88;
       }
     } else if (isHero) {
-      boost = 1.08;
+      boost = 1.38;
     }
 
     // Devanagari ligatures break if synthetic italic is forced
@@ -1254,7 +1318,7 @@ function renderCaptionOverlay(
     const text = uppercase && !isDevanagari ? raw.toUpperCase() : raw;
     const mult = (word.sizeMultiplier || 2.0) / 2.0;
     const wordFontSize = Math.round(
-      baseFontSize * Math.max(0.74, Math.min(2.05, mult * boost)),
+      baseFontSize * Math.max(0.72, Math.min(2.75, mult * boost)),
     );
     const italicPrefix = wordItalic ? 'italic ' : '';
     ctx.font = `${italicPrefix}${wordWeight} ${wordFontSize}px "${wordFamily}", "Noto Sans Devanagari", sans-serif`;
@@ -1668,13 +1732,13 @@ function renderEditorialMagazineOverlay(
   style: CaptionStyleConfig,
   scriptMode: ScriptMode,
 ): void {
-  // Always center editorial typography inside a strict >=10% left/right safe frame
   const isLandscape = w >= h * 1.15;
+  const isIvory = style.presetId === 'kinecut_ivory';
   const scaleBase = isLandscape ? h / 1080 : w / 1080;
-  const safePadX = w * 0.1;
+  const safePadX = w * 0.08;
   const maxBlockW = Math.max(
-    w * 0.5,
-    Math.min(w - safePadX * 2, w * Math.min(0.82, style.maxWidthPct || 0.82)),
+    w * 0.54,
+    Math.min(w - safePadX * 2, w * Math.min(0.88, Math.max(0.84, style.maxWidthPct || 0.84))),
   );
 
   const heroIdx = pickEditorialHeroIndex(words, scriptMode);
@@ -1692,36 +1756,43 @@ function renderEditorialMagazineOverlay(
   const heroDisplay = heroIsDev || !useUppercaseHero ? heroRaw : heroRaw.toUpperCase();
   const heroFontFamily = heroIsDev
     ? 'Noto Sans Devanagari'
-    : pairing?.heroFont || (style.presetId === 'editorial_shayari' ? 'Outfit' : 'Anton');
-  const heroWeight = pairing?.heroWeight ?? (style.presetId === 'editorial_shayari' ? 900 : 800);
+    : pairing?.heroFont || (isIvory || style.presetId === 'editorial_shayari' ? 'Outfit' : 'Anton');
+  const heroWeight =
+    pairing?.heroWeight ?? (isIvory || style.presetId === 'editorial_shayari' ? 900 : 800);
   const heroItalicPrefix = !heroIsDev && pairing?.heroItalic ? 'italic ' : '';
 
   const hasInlineEmoji = Boolean(
     (style.autoEmojiPop || style.autoEmojiLevel !== 'off') && caption.suggestedEmoji,
   );
-  const inlineEmojiReserve = hasInlineEmoji ? Math.round(92 * scaleBase) : 0;
+  const inlineEmojiReserve = hasInlineEmoji ? Math.round(108 * scaleBase) : 0;
 
-  // Responsive hero sizing accounting for pop/spring overshoot so long words never clip
+  // KineCut-faithful MASSIVE hero sizing: honors BOTH style.fontSize slider AND per-word sizeMultiplier
+  const fontSliderScale = Math.max(0.68, Math.min(1.85, (style.fontSize || 64) / 58));
+  const wordSizeBoost = Math.max(
+    0.85,
+    Math.min(1.45, (heroWord.sizeMultiplier || 3.6) / 3.4),
+  );
   const rawHeroSize = Math.round(
-    (isLandscape ? 140 : 114) * scaleBase * Math.max(0.72, Math.min(1.2, style.fontSize / 56)),
+    (isLandscape ? 210 : 182) * scaleBase * fontSliderScale * wordSizeBoost,
   );
   ctx.font = `${heroItalicPrefix}${heroWeight} ${rawHeroSize}px "${heroFontFamily}", "Noto Sans Devanagari", sans-serif`;
   const heroTrackPx = heroIsDev
     ? 0
-    : style.presetId === 'editorial_shayari'
-      ? -rawHeroSize * 0.012
+    : isIvory || style.presetId === 'editorial_shayari'
+      ? -rawHeroSize * 0.015
       : rawHeroSize * 0.01;
   const measuredHeroW = measureTextWithTracking(ctx, heroDisplay, heroTrackPx);
-  const heroOvershootPad = 1.14;
-  const effectiveHeroW = measuredHeroW * heroOvershootPad + rawHeroSize * 0.06;
-  const heroMaxW = Math.max(100 * scaleBase, maxBlockW - inlineEmojiReserve);
+  const heroOvershootPad = 1.07;
+  const effectiveHeroW = measuredHeroW * heroOvershootPad + rawHeroSize * 0.04;
+  const heroMaxW = Math.max(120 * scaleBase, maxBlockW - inlineEmojiReserve);
   const heroFit = effectiveHeroW > heroMaxW ? heroMaxW / effectiveHeroW : 1;
-  const heroSize = Math.max(Math.round(22 * scaleBase), Math.round(rawHeroSize * heroFit));
+  const heroSize = Math.max(Math.round(34 * scaleBase), Math.round(rawHeroSize * heroFit));
   const scaledHeroTrack = heroTrackPx * heroFit;
 
+  // Keep supporting italic serif crisp & distinctly smaller (~1/3 hero size) for dramatic 3× contrast
   const supportFontSize = Math.max(
-    Math.round(22 * scaleBase),
-    Math.round(Math.min(isLandscape ? 54 : 46, heroSize * 0.46) * (isLandscape ? 1 : 0.92)),
+    Math.round(28 * scaleBase),
+    Math.round(Math.min(isLandscape ? 60 : 54, Math.max(heroSize * 0.34, 42 * scaleBase * Math.min(1.25, fontSliderScale)))),
   );
   const supportFontFamily =
     scriptMode === 'devanagari'
@@ -1757,11 +1828,11 @@ function renderEditorialMagazineOverlay(
   const leadRows = wrapSupportWords(leadWords);
   const tailRows = wrapSupportWords(tailWords);
 
-  const supportLineH = supportFontSize * 1.24;
-  const heroBlockH = heroSize * 1.12;
-  const accentGap = Math.round(14 * scaleBase);
-  const blockGapTop = leadRows.length > 0 ? Math.round(12 * scaleBase) : 0;
-  const blockGapBottom = tailRows.length > 0 ? Math.round(22 * scaleBase) : 0;
+  const supportLineH = supportFontSize * 1.26;
+  const heroBlockH = heroSize * 1.04;
+  const accentGap = isIvory ? Math.round(6 * scaleBase) : Math.round(14 * scaleBase);
+  const blockGapTop = leadRows.length > 0 ? Math.round(10 * scaleBase) : 0;
+  const blockGapBottom = tailRows.length > 0 ? Math.round(16 * scaleBase) : 0;
 
   const totalH =
     leadRows.length * supportLineH +
@@ -1771,11 +1842,12 @@ function renderEditorialMagazineOverlay(
     blockGapBottom +
     tailRows.length * supportLineH;
 
-  const anchorX = w / 2;
-  const topY = h * 0.5 - totalH / 2;
+  const anchorX = w * (typeof style.positionX === 'number' ? Math.max(0.2, Math.min(0.8, style.positionX)) : 0.5);
+  const centerY = h * (typeof style.positionY === 'number' ? Math.max(0.2, Math.min(0.8, style.positionY)) : 0.5);
+  const topY = centerY - totalH / 2;
 
   const speedMult =
-    style.motionSpeed === 'fast' ? 1.45 : style.motionSpeed === 'slow' ? 0.7 : 1.0;
+    style.motionSpeed === 'fast' ? 1.45 : style.motionSpeed === 'slow' ? 0.72 : 1.0;
 
   const renderSupportRow = (row: CaptionWord[], rowY: number, isTail: boolean) => {
     const pref = supportItalic ? 'italic ' : '';
@@ -1787,7 +1859,7 @@ function renderEditorialMagazineOverlay(
     const italicPad = supportItalic ? supportFontSize * 0.14 : 0;
     const rowScale =
       rawTotalW + italicPad > maxBlockW ? maxBlockW / (rawTotalW + italicPad) : 1;
-    const rowFontSize = Math.max(Math.round(12 * scaleBase), Math.round(supportFontSize * rowScale));
+    const rowFontSize = Math.max(Math.round(16 * scaleBase), Math.round(supportFontSize * rowScale));
     const spW = spBase * rowScale;
     const widths = rawWidths.map((rw) => rw * rowScale);
     const totalW = widths.reduce((a, b) => a + b, 0) + Math.max(0, row.length - 1) * spW;
@@ -1798,19 +1870,23 @@ function renderEditorialMagazineOverlay(
       const isActive = isTimeInRangeMs(timeMs, wt.startTimeMs, wt.endTimeMs);
       const isSpoken = timeMs > wt.endTimeMs;
       const elapsedMs = timeMs - wt.startTimeMs;
-      const started = elapsedMs >= -30;
-      const p = started ? easeOutQuart(((elapsedMs + 30) / 260) * speedMult) : 0;
+      const started = elapsedMs >= -40;
+      const p = started ? easeOutQuart(((elapsedMs + 40) / 230) * speedMult) : 0;
       const wordSpan = Math.max(90, wt.endTimeMs - wt.startTimeMs);
       const activeProg = isActive ? clamp01(elapsedMs / wordSpan) : 0;
       const activeDecay = isActive
         ? 1
         : isSpoken
-          ? Math.max(0, 1 - easeOutCubic((timeMs - wt.endTimeMs) / (160 / speedMult)))
+          ? Math.max(0, 1 - easeOutCubic((timeMs - wt.endTimeMs) / (155 / speedMult)))
           : 0;
 
-      // In 'reveal' mode: word materializes on beat with smooth upward spring glide
-      // In 'fade'/'dim_others': calm pre-visibility (0.36) with zero distracting baseline jump
-      const baseUnspokenAlpha = style.motionRevealMode === 'reveal' ? 0 : 0.36;
+      // Progressive KineCut reveal: hide unspoken words in 'reveal', keep super subtle 0.18 in 'fade'
+      const baseUnspokenAlpha =
+        style.motionRevealMode === 'reveal'
+          ? 0
+          : style.motionRevealMode === 'all'
+            ? 0.92
+            : 0.18;
       const alpha = started
         ? baseUnspokenAlpha + (1 - baseUnspokenAlpha) * p
         : baseUnspokenAlpha;
@@ -1819,16 +1895,16 @@ function renderEditorialMagazineOverlay(
         return;
       }
 
-      const offsetY = 0;
-      const pulseScale = 1 + 0.055 * Math.sin(activeProg * Math.PI) * activeDecay;
+      const glideY = started ? (1 - p) * 14 * scaleBase : 14 * scaleBase;
+      const pulseScale = 1 + 0.045 * Math.sin(activeProg * Math.PI) * activeDecay;
       const wordCenterX = cx + widths[i] / 2;
 
       ctx.save();
       ctx.globalAlpha *= alpha;
-      ctx.translate(wordCenterX, rowY + offsetY);
+      ctx.translate(wordCenterX, rowY + (style.motionRevealMode === 'all' ? 0 : glideY));
       ctx.scale(pulseScale, pulseScale);
       ctx.font = `${pref}600 ${rowFontSize}px "${supportFontFamily}", "Noto Sans Devanagari", sans-serif`;
-      ctx.fillStyle = isTail ? style.textColor || '#3A3029' : style.textColor || '#241D18';
+      ctx.fillStyle = isTail ? style.textColor || '#2C2621' : style.textColor || '#1C1714';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillText(getText(wd), 0, 0);
@@ -1840,14 +1916,14 @@ function renderEditorialMagazineOverlay(
 
   let cursorY = topY;
 
-  // Tier 1: Strictly center-aligned italic supporting line above keyword
+  // Tier 1: Crisp italic supporting line above hero keyword
   for (const r of leadRows) {
     renderSupportRow(r, cursorY + supportLineH / 2, false);
     cursorY += supportLineH;
   }
   cursorY += blockGapTop;
 
-  // Tier 2: Strictly center-aligned bold hero keyword with silky damped spring
+  // Tier 2: MASSIVE bold hero keyword with silky damped spring & subtle vertical lift
   const heroTiming = getWordTimingMs(heroWord);
   const heroElapsedMs = timeMs - heroTiming.startTimeMs;
   const heroActive = isTimeInRangeMs(timeMs, heroTiming.startTimeMs, heroTiming.endTimeMs);
@@ -1856,24 +1932,31 @@ function renderEditorialMagazineOverlay(
     : timeMs > heroTiming.endTimeMs
       ? Math.max(0, 1 - easeOutCubic((timeMs - heroTiming.endTimeMs) / (210 / speedMult)))
       : 0;
-  const heroStarted = heroElapsedMs >= -60;
-  const heroEntryT = heroStarted ? clamp01(((heroElapsedMs + 60) / 300) * speedMult) : 0;
-  const heroPreAlpha = style.motionRevealMode === 'reveal' ? 0 : 0.34;
+  const heroStarted = heroElapsedMs >= -70;
+  const heroEntryT = heroStarted ? clamp01(((heroElapsedMs + 70) / 290) * speedMult) : 0;
+  const heroPreAlpha =
+    style.motionRevealMode === 'reveal'
+      ? 0
+      : style.motionRevealMode === 'all'
+        ? 0.96
+        : 0.22;
   const heroScale = heroStarted
-    ? 0.86 + 0.14 * easeOutBack(heroEntryT, 1.38) + 0.045 * heroDecay * clamp01(heroEntryT * 1.4)
-    : 0.92;
+    ? 0.8 + 0.2 * easeOutBack(heroEntryT, 1.32) + 0.035 * heroDecay * clamp01(heroEntryT * 1.4)
+    : 0.88;
   const heroAlpha = heroStarted
     ? heroPreAlpha + (1 - heroPreAlpha) * easeOutQuart(heroEntryT)
     : heroPreAlpha;
-  const heroOffsetY = 0;
-  const heroColor = heroWord.wordColor || style.activeWordColor || '#DB2777';
+  const heroOffsetY = heroStarted
+    ? (1 - easeOutQuart(heroEntryT)) * 20 * scaleBase
+    : 20 * scaleBase;
+  const heroColor = heroWord.wordColor || style.activeWordColor || '#BE0E54';
 
   ctx.font = `${heroItalicPrefix}${heroWeight} ${heroSize}px "${heroFontFamily}", "Noto Sans Devanagari", sans-serif`;
   let effectiveHeroSize = heroSize;
   let effectiveHeroTrack = scaledHeroTrack;
   let finalHeroW = measureTextWithTracking(ctx, heroDisplay, effectiveHeroTrack);
-  let inlineEmojiSize = Math.round(effectiveHeroSize * 0.64);
-  let inlineEmojiGap = hasInlineEmoji ? Math.round(effectiveHeroSize * 0.22) : 0;
+  let inlineEmojiSize = Math.round(effectiveHeroSize * 0.62);
+  let inlineEmojiGap = hasInlineEmoji ? Math.round(effectiveHeroSize * 0.2) : 0;
   let inlineEmojiActualW = 0;
   if (hasInlineEmoji && caption.suggestedEmoji) {
     ctx.save();
@@ -1885,12 +1968,12 @@ function renderEditorialMagazineOverlay(
   if (finalHeroW * heroOvershootPad + extraEmojiW > maxBlockW) {
     const shrink = maxBlockW / (finalHeroW * heroOvershootPad + extraEmojiW);
     effectiveHeroSize = Math.max(
-      Math.round(14 * scaleBase),
-      Math.floor(effectiveHeroSize * shrink * 0.96),
+      Math.round(28 * scaleBase),
+      Math.floor(effectiveHeroSize * shrink * 0.98),
     );
     effectiveHeroTrack = effectiveHeroTrack * shrink;
-    inlineEmojiSize = Math.round(effectiveHeroSize * 0.64);
-    inlineEmojiGap = hasInlineEmoji ? Math.round(effectiveHeroSize * 0.22) : 0;
+    inlineEmojiSize = Math.round(effectiveHeroSize * 0.62);
+    inlineEmojiGap = hasInlineEmoji ? Math.round(effectiveHeroSize * 0.2) : 0;
     ctx.font = `${heroItalicPrefix}${heroWeight} ${effectiveHeroSize}px "${heroFontFamily}", "Noto Sans Devanagari", sans-serif`;
     finalHeroW = measureTextWithTracking(ctx, heroDisplay, effectiveHeroTrack);
     if (hasInlineEmoji && caption.suggestedEmoji) {
@@ -1906,15 +1989,17 @@ function renderEditorialMagazineOverlay(
   if (heroAlpha > 0.01) {
     ctx.save();
     ctx.globalAlpha *= heroAlpha;
-    ctx.translate(heroCenterX, heroCenterY + heroOffsetY);
+    ctx.translate(heroCenterX, heroCenterY + (style.motionRevealMode === 'all' ? 0 : heroOffsetY));
     ctx.scale(heroScale, heroScale);
     ctx.font = `${heroItalicPrefix}${heroWeight} ${effectiveHeroSize}px "${heroFontFamily}", "Noto Sans Devanagari", sans-serif`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillStyle = heroColor;
-    ctx.shadowColor = heroDecay > 0 ? `${heroColor}44` : `${heroColor}22`;
-    ctx.shadowBlur = Math.round((16 + 10 * heroDecay) * scaleBase);
-    ctx.shadowOffsetY = Math.round(4 * scaleBase);
+    if (!isIvory) {
+      ctx.shadowColor = heroDecay > 0 ? `${heroColor}44` : `${heroColor}22`;
+      ctx.shadowBlur = Math.round((16 + 10 * heroDecay) * scaleBase);
+      ctx.shadowOffsetY = Math.round(4 * scaleBase);
+    }
     drawTextWithTracking(ctx, heroDisplay, effectiveHeroTrack, 'fill');
     ctx.restore();
   }
@@ -1928,7 +2013,7 @@ function renderEditorialMagazineOverlay(
     const ep = heroStarted ? easeOutBack(heroEntryT, 1.5) : 0.85;
     ctx.save();
     ctx.globalAlpha *= heroAlpha;
-    ctx.translate(emojiX, heroCenterY + heroOffsetY);
+    ctx.translate(emojiX, heroCenterY + (style.motionRevealMode === 'all' ? 0 : heroOffsetY));
     ctx.scale(0.85 + 0.15 * ep, 0.85 + 0.15 * ep);
     ctx.font = `${inlineEmojiSize}px "Apple Color Emoji", "Segoe UI Emoji", sans-serif`;
     ctx.textAlign = 'center';
@@ -1937,36 +2022,38 @@ function renderEditorialMagazineOverlay(
     ctx.restore();
   }
 
-  // Thin centered horizontal accent line with rose-to-pink gradient expanding from center
-  const barProgress = heroStarted
-    ? easeOutQuart(((heroElapsedMs + 30) / 380) * speedMult)
-    : style.motionRevealMode === 'reveal'
-      ? 0
-      : 0.4;
-  const barMaxW = Math.min(maxBlockW * 0.72, Math.max(128 * scaleBase, finalHeroW * 0.86));
-  const barW = barMaxW * barProgress;
-  const barH = Math.max(2, Math.round(2.4 * scaleBase));
-  const barY = cursorY + heroBlockH + Math.round(4 * scaleBase);
-  const barX = anchorX - barW / 2;
+  // Centered horizontal accent line on editorial blush (kept pure & ultra-clean on kinecut_ivory)
+  if (!isIvory) {
+    const barProgress = heroStarted
+      ? easeOutQuart(((heroElapsedMs + 30) / 360) * speedMult)
+      : style.motionRevealMode === 'reveal'
+        ? 0
+        : 0.4;
+    const barMaxW = Math.min(maxBlockW * 0.72, Math.max(140 * scaleBase, finalHeroW * 0.88));
+    const barW = barMaxW * barProgress;
+    const barH = Math.max(2, Math.round(2.6 * scaleBase));
+    const barY = cursorY + heroBlockH + Math.round(4 * scaleBase);
+    const barX = anchorX - barW / 2;
 
-  if (barW > 4) {
-    ctx.save();
-    ctx.globalAlpha *= Math.min(1, heroAlpha * 0.9);
-    const barGrad = ctx.createLinearGradient(barX, barY, barX + barW, barY);
-    barGrad.addColorStop(0, `${heroColor}18`);
-    barGrad.addColorStop(0.22, heroColor);
-    barGrad.addColorStop(0.5, '#F472B6');
-    barGrad.addColorStop(0.78, heroColor);
-    barGrad.addColorStop(1, `${heroColor}18`);
-    ctx.fillStyle = barGrad;
-    drawRoundedRect(ctx, barX, barY, barW, barH, barH / 2);
-    ctx.fill();
-    ctx.restore();
+    if (barW > 4) {
+      ctx.save();
+      ctx.globalAlpha *= Math.min(1, heroAlpha * 0.9);
+      const barGrad = ctx.createLinearGradient(barX, barY, barX + barW, barY);
+      barGrad.addColorStop(0, `${heroColor}18`);
+      barGrad.addColorStop(0.22, heroColor);
+      barGrad.addColorStop(0.5, '#F472B6');
+      barGrad.addColorStop(0.78, heroColor);
+      barGrad.addColorStop(1, `${heroColor}18`);
+      ctx.fillStyle = barGrad;
+      drawRoundedRect(ctx, barX, barY, barW, barH, barH / 2);
+      ctx.fill();
+      ctx.restore();
+    }
   }
 
   cursorY += heroBlockH + accentGap + blockGapBottom;
 
-  // Tier 3: Strictly center-aligned follow-up subtitle line below divider
+  // Tier 3: Crisp follow-up italic subtitle line below hero keyword
   for (const r of tailRows) {
     renderSupportRow(r, cursorY + supportLineH / 2, true);
     cursorY += supportLineH;

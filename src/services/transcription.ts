@@ -282,7 +282,7 @@ export function createSimpleSegmentFromText(
         start: msToSec(wStartMs),
         end: msToSec(wEndMs),
         isKeyword: isKey,
-        sizeMultiplier: isKey ? 3.2 : 2.0,
+        sizeMultiplier: isKey ? 3.8 : 2.0,
         emoji: '',
       };
     }),

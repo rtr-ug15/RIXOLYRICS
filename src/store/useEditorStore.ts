@@ -211,8 +211,8 @@ function buildSnapshotFromTemplate(templateId: string): EditorSnapshot {
     captionStyle: {
       ...DEFAULT_CAPTION_STYLE,
       ...preset.config,
-      presetId: 'editorial_shayari',
-      presetName: 'Editorial Shayari',
+      presetId: preset.id,
+      presetName: preset.name,
       positionX: 0.5,
       positionY: 0.5,
     },
@@ -460,7 +460,15 @@ export const useEditorStore = create<EditorState>((set, get) => {
         const chunk = Math.max(1, s.wordsPerScene);
         const rebuilt: CaptionSegment[] = [];
         for (let i = 0; i < allWords.length; i += chunk) {
-          const slice = allWords.slice(i, i + chunk);
+          const rawSlice = allWords.slice(i, i + chunk);
+          const keyIdx = pickEmotionalKeywordIndex(
+            rawSlice.map((w) => w.hinglishWord || w.devanagariWord),
+          );
+          const slice = rawSlice.map((w, idx) => ({
+            ...w,
+            isKeyword: idx === keyIdx,
+            sizeMultiplier: idx === keyIdx ? 3.8 : 2.0,
+          }));
           const first = getWordTimingMs(slice[0]);
           const last = getWordTimingMs(slice[slice.length - 1]);
           rebuilt.push({
@@ -488,7 +496,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
           words: c.words.map((w) => ({
             ...w,
             wordColor: undefined,
-            sizeMultiplier: w.isKeyword ? 3.2 : 2.0,
+            sizeMultiplier: w.isKeyword ? 3.8 : 2.0,
           })),
         })),
       })),
@@ -504,7 +512,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
             words: c.words.map((w, idx) => ({
               ...w,
               isKeyword: idx === bestIdx,
-              sizeMultiplier: idx === bestIdx ? 3.4 : 2.0,
+              sizeMultiplier: idx === bestIdx ? 3.8 : 2.0,
             })),
           };
         }),
@@ -806,10 +814,6 @@ export const useEditorStore = create<EditorState>((set, get) => {
         captionStyle: {
           ...s.captionStyle,
           ...patch,
-          presetId: 'editorial_shayari',
-          presetName: 'Editorial Shayari',
-          positionX: 0.5,
-          positionY: 0.5,
         },
       }));
     },
@@ -826,11 +830,14 @@ export const useEditorStore = create<EditorState>((set, get) => {
         captionStyle: {
           ...s.captionStyle,
           ...preset.config,
-          presetId: 'editorial_shayari',
-          presetName: 'Editorial Shayari',
-          positionX: 0.5,
-          positionY: 0.5,
+          presetId: preset.id,
+          presetName: preset.name,
         },
+        clips: s.clips.map((c) =>
+          c.mediaKind === 'solid' || c.sourceUrl.startsWith('procedural://')
+            ? {...c, solidColor: preset.config.canvasBgColor || c.solidColor}
+            : c,
+        ),
       }));
     },
 

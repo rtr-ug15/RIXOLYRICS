@@ -431,7 +431,10 @@ export function cleanTranscriptionSegments(
     const singleKeywordWords = words.map((w, wi) => ({
       ...w,
       isKeyword: wi === chosenKeyIdx,
-      sizeMultiplier: wi === chosenKeyIdx ? 3.4 : 2.0,
+      sizeMultiplier:
+        wi === chosenKeyIdx
+          ? Math.max(3.8, w.sizeMultiplier >= 2.45 ? w.sizeMultiplier : 3.8)
+          : 2.0,
     }));
     cleanedSegments.push({
       ...seg,

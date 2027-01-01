@@ -129,24 +129,47 @@ export const StylePickerScreen: React.FC = () => {
                       : 'border-[#E2E8F0] hover:border-[#CBD5E1]'
                   }`}
                 >
-                  <div className="relative aspect-video overflow-hidden px-5 py-4 flex flex-col items-center justify-center text-center bg-gradient-to-br from-[#FFF5F8] via-[#FDECF2] to-[#FCE7F3]">
-                    <div
-                      aria-hidden="true"
-                      className="pointer-events-none absolute -top-6 -left-6 w-24 h-24 rounded-full bg-[#F472B6]/25 blur-xl"
-                    />
-                    <div
-                      aria-hidden="true"
-                      className="pointer-events-none absolute -bottom-8 -right-4 w-28 h-28 rounded-full bg-[#EC4899]/20 blur-2xl"
-                    />
-                    <div
-                      aria-hidden="true"
-                      className="pointer-events-none absolute top-4 right-8 w-10 h-10 rounded-full bg-[#FBCFE8]/65 border border-white/70 blur-[2px]"
-                    />
-                    <div
-                      aria-hidden="true"
-                      className="pointer-events-none absolute bottom-5 left-10 w-8 h-8 rounded-full bg-[#F9A8D4]/45 border border-white/60 blur-[1.5px]"
-                    />
-                    <div className="relative z-10 flex flex-col items-center justify-center text-center gap-1">
+                  <div
+                    style={{backgroundColor: preset.cardBg}}
+                    className={`relative aspect-video overflow-hidden px-5 py-4 flex flex-col items-center justify-center text-center ${
+                      preset.id === 'editorial_shayari'
+                        ? 'bg-gradient-to-br from-[#FFF5F8] via-[#FDECF2] to-[#FCE7F3]'
+                        : ''
+                    }`}
+                  >
+                    {preset.id === 'editorial_shayari' && (
+                      <>
+                        <div
+                          aria-hidden="true"
+                          className="pointer-events-none absolute -top-6 -left-6 w-24 h-24 rounded-full bg-[#F472B6]/25 blur-xl"
+                        />
+                        <div
+                          aria-hidden="true"
+                          className="pointer-events-none absolute -bottom-8 -right-4 w-28 h-28 rounded-full bg-[#EC4899]/20 blur-2xl"
+                        />
+                        <div
+                          aria-hidden="true"
+                          className="pointer-events-none absolute top-4 right-8 w-10 h-10 rounded-full bg-[#FBCFE8]/65 border border-white/70 blur-[2px]"
+                        />
+                        <div
+                          aria-hidden="true"
+                          className="pointer-events-none absolute bottom-5 left-10 w-8 h-8 rounded-full bg-[#F9A8D4]/45 border border-white/60 blur-[1.5px]"
+                        />
+                      </>
+                    )}
+                    {preset.id === 'kinecut_ivory' && (
+                      <>
+                        <div
+                          aria-hidden="true"
+                          className="pointer-events-none absolute top-4 left-8 w-6 h-6 rounded-full bg-[#B8B2A6]/20 blur-[3px]"
+                        />
+                        <div
+                          aria-hidden="true"
+                          className="pointer-events-none absolute bottom-5 right-10 w-7 h-7 rounded-full bg-[#B8B2A6]/20 blur-[4px]"
+                        />
+                      </>
+                    )}
+                    <div className="relative z-10 flex flex-col items-center justify-center text-center gap-0.5">
                       {preset.previewLines.map((line, idx) => (
                         <React.Fragment key={idx}>
                           <span
@@ -160,7 +183,7 @@ export const StylePickerScreen: React.FC = () => {
                           >
                             {line.text}
                           </span>
-                          {line.uppercase && (
+                          {line.uppercase && preset.id === 'editorial_shayari' && (
                             <span
                               aria-hidden="true"
                               className="block w-20 h-[2px] rounded-full bg-gradient-to-r from-[#BE0E54]/15 via-[#DB2777] to-[#BE0E54]/15 my-0.5"
@@ -196,12 +219,12 @@ export const StylePickerScreen: React.FC = () => {
         <button
           type="button"
           onClick={() => {
-            applyStylePreset(captionStyle.presetId || 'editorial_shayari');
+            applyStylePreset(captionStyle.presetId || 'kinecut_ivory');
             setScreen('generating');
           }}
           className="w-full h-11 rounded-xl tf-gradient-bg text-white font-display font-bold text-sm flex items-center justify-center gap-2 shadow-sm hover:opacity-95 active:scale-[0.99] transition-all"
         >
-          <span className="truncate">Generate Editorial Shayari Video</span>
+          <span className="truncate">Generate {captionStyle.presetName || 'KineCut'} Video</span>
           <ArrowRight className="w-4 h-4 shrink-0" />
         </button>
       </div>

@@ -1510,16 +1510,28 @@ export const SceneEditorScreen: React.FC<SceneEditorScreenProps> = ({
 
                                   <button
                                     type="button"
-                                    onClick={() =>
+                                    onClick={() => {
+                                      const nextOn = !wd.isKeyword;
+                                      if (nextOn) {
+                                        scene.words.forEach((other) => {
+                                          if (other.id !== wd.id && other.isKeyword) {
+                                            updateCaptionWord(scene.id, other.id, {
+                                              isKeyword: false,
+                                              sizeMultiplier: 2.0,
+                                            });
+                                          }
+                                        });
+                                      }
                                       updateCaptionWord(scene.id, wd.id, {
-                                        isKeyword: !wd.isKeyword,
-                                        sizeMultiplier: !wd.isKeyword ? 3.7 : 2.0,
-                                      })
-                                    }
-                                    aria-label="Highlight keyword"
+                                        isKeyword: nextOn,
+                                        sizeMultiplier: nextOn ? 3.8 : 2.0,
+                                      });
+                                    }}
+                                    aria-label="Make word hero BIG"
+                                    title={wd.isKeyword ? 'Hero word (click to unstar)' : 'Make this word BIG hero'}
                                     className={`p-1.5 rounded-lg transition-colors ${
                                       wd.isKeyword
-                                        ? 'text-[#BE0E54]'
+                                        ? 'bg-[#FFF1F2] text-[#BE0E54]'
                                         : 'text-[#64748B] hover:text-[#475569]'
                                     }`}
                                   >
@@ -1891,32 +1903,91 @@ export const SceneEditorScreen: React.FC<SceneEditorScreenProps> = ({
                   </div>
                 </div>
 
-                {/* FRAME RATIO (16:9 RECTANGLE DEFAULT) */}
-                <div className="space-y-2">
-                  <div className="text-[11px] font-mono tracking-wider text-[#64748B] uppercase">
-                    Video Frame Size
+                {/* HERO TEXT SIZE & MOTION REVEAL (KineCut smooth controls) */}
+                <div className="tf-card rounded-2xl p-4 space-y-3 border border-[#E2E8F0]">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-mono tracking-wider text-[#64748B] font-bold uppercase">
+                      Text &amp; Hero Size
+                    </span>
+                    <span className="font-mono font-bold text-xs text-[#0F172A] tabular-nums">
+                      {Math.round(captionStyle.fontSize)}px
+                    </span>
                   </div>
-                  <div className="grid grid-cols-3 gap-2 pt-1">
-                    {(
-                      [
-                        {id: '16:9', label: '16:9 Rectangle'},
-                        {id: '9:16', label: '9:16 Vertical'},
-                        {id: '1:1', label: '1:1 Square'},
-                      ] as Array<{id: AspectRatio; label: string}>
-                    ).map((opt) => (
+                  <input
+                    type="range"
+                    min={40}
+                    max={108}
+                    step={2}
+                    value={Math.max(40, Math.min(108, captionStyle.fontSize || 66))}
+                    onChange={(e) =>
+                      updateCaptionStyle({fontSize: Number(e.target.value)})
+                    }
+                    className="w-full"
+                  />
+                  <div className="grid grid-cols-4 gap-1.5">
+                    {[
+                      {label: 'Compact', size: 50},
+                      {label: 'Normal', size: 66},
+                      {label: 'Big', size: 80},
+                      {label: 'XL Punch', size: 96},
+                    ].map((opt) => (
                       <button
-                        key={opt.id}
+                        key={opt.label}
                         type="button"
-                        onClick={() => setAspectRatio(opt.id)}
-                        className={`py-2 px-2 rounded-xl font-semibold text-[11px] ${
-                          aspectRatio === opt.id
+                        onClick={() => updateCaptionStyle({fontSize: opt.size})}
+                        className={`py-1.5 rounded-lg text-[11px] font-semibold transition-all ${
+                          Math.abs((captionStyle.fontSize || 66) - opt.size) <= 4
                             ? 'bg-[#F5F3FF] border border-[#8B5CF6] text-[#7C3AED]'
-                            : 'bg-white border border-[#E2E8F0] text-[#64748B]'
+                            : 'bg-white border border-[#E2E8F0] text-[#475569]'
                         }`}
                       >
                         {opt.label}
                       </button>
                     ))}
+                  </div>
+
+                  <div className="pt-2 border-t border-[#E2E8F0] space-y-2">
+                    <div className="text-[11px] font-mono tracking-wider text-[#64748B] uppercase">
+                      Word Reveal &amp; Speed
+                    </div>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      {(
+                        [
+                          {id: 'reveal', label: 'Reveal (Beat)'},
+                          {id: 'fade', label: 'Soft Fade'},
+                          {id: 'all', label: 'Always On'},
+                        ] as const
+                      ).map((m) => (
+                        <button
+                          key={m.id}
+                          type="button"
+                          onClick={() => updateCaptionStyle({motionRevealMode: m.id})}
+                          className={`py-1.5 px-2 rounded-lg text-[11px] font-semibold ${
+                            captionStyle.motionRevealMode === m.id
+                              ? 'bg-[#F5F3FF] border border-[#8B5CF6] text-[#7C3AED]'
+                              : 'bg-white border border-[#E2E8F0] text-[#475569]'
+                          }`}
+                        >
+                          {m.label}
+                        </button>
+                      ))}
+                    </div>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      {(['slow', 'normal', 'fast'] as const).map((spd) => (
+                        <button
+                          key={spd}
+                          type="button"
+                          onClick={() => updateCaptionStyle({motionSpeed: spd})}
+                          className={`py-1.5 rounded-lg text-[11px] font-semibold capitalize ${
+                            captionStyle.motionSpeed === spd
+                              ? 'bg-[#0F172A] text-white'
+                              : 'bg-white border border-[#E2E8F0] text-[#475569]'
+                          }`}
+                        >
+                          {spd}
+                        </button>
+                      ))}
+                    </div>
                   </div>
                 </div>
 
@@ -2114,15 +2185,26 @@ export const SceneEditorScreen: React.FC<SceneEditorScreenProps> = ({
                             : 'border-[#E2E8F0]'
                         }`}
                       >
-                        <div className="relative aspect-video overflow-hidden px-3 flex flex-col items-center justify-center text-center bg-gradient-to-br from-[#FFF5F8] via-[#FDECF2] to-[#FCE7F3]">
-                          <div
-                            aria-hidden="true"
-                            className="pointer-events-none absolute -top-5 -left-5 w-16 h-16 rounded-full bg-[#F472B6]/25 blur-lg"
-                          />
-                          <div
-                            aria-hidden="true"
-                            className="pointer-events-none absolute -bottom-6 -right-3 w-20 h-20 rounded-full bg-[#EC4899]/20 blur-xl"
-                          />
+                        <div
+                          style={{backgroundColor: preset.cardBg}}
+                          className={`relative aspect-video overflow-hidden px-3 flex flex-col items-center justify-center text-center ${
+                            preset.id === 'editorial_shayari'
+                              ? 'bg-gradient-to-br from-[#FFF5F8] via-[#FDECF2] to-[#FCE7F3]'
+                              : ''
+                          }`}
+                        >
+                          {preset.id === 'editorial_shayari' && (
+                            <>
+                              <div
+                                aria-hidden="true"
+                                className="pointer-events-none absolute -top-5 -left-5 w-16 h-16 rounded-full bg-[#F472B6]/25 blur-lg"
+                              />
+                              <div
+                                aria-hidden="true"
+                                className="pointer-events-none absolute -bottom-6 -right-3 w-20 h-20 rounded-full bg-[#EC4899]/20 blur-xl"
+                              />
+                            </>
+                          )}
                           <div className="relative z-10 flex flex-col items-center justify-center text-center gap-0.5">
                             {preset.previewLines.map((ln, idx) => (
                               <React.Fragment key={idx}>
@@ -2132,12 +2214,12 @@ export const SceneEditorScreen: React.FC<SceneEditorScreenProps> = ({
                                     color: ln.color,
                                   }}
                                   className={`leading-tight truncate max-w-full ${
-                                    ln.uppercase ? 'text-sm font-black uppercase' : 'text-[11px] font-medium'
+                                    ln.uppercase ? 'text-base font-black uppercase' : 'text-[11px] font-medium'
                                   } ${ln.italic ? 'italic' : ''}`}
                                 >
                                   {ln.text}
                                 </span>
-                                {ln.uppercase && (
+                                {ln.uppercase && preset.id === 'editorial_shayari' && (
                                   <span
                                     aria-hidden="true"
                                     className="block w-14 h-[1.5px] rounded-full bg-gradient-to-r from-[#BE0E54]/15 via-[#DB2777] to-[#BE0E54]/15 my-0.5"
